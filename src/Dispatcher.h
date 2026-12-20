@@ -78,6 +78,8 @@ public:
 
   virtual float getLastRSSI() const { return 0; }
   virtual float getLastSNR() const { return 0; }
+  // Apply per-packet TX power (meshcore-adaptive). Default: unsupported.
+  virtual void setTxPower(int8_t dbm) { (void)dbm; }
 };
 
 /**
@@ -124,6 +126,7 @@ class Dispatcher {
   unsigned long radio_nonrx_start;
   unsigned long next_floor_calib_time, next_agc_reset_time;
   bool  prev_isrecv_mode;
+  int8_t tx_ceiling_dbm;  // TX_POWER_UNSET until a role sets a ceiling
   uint32_t n_sent_flood, n_sent_direct;
   uint32_t n_recv_flood, n_recv_direct;
   unsigned long tx_budget_ms;
@@ -143,6 +146,7 @@ protected:
     : _radio(&radio), _ms(&ms), _mgr(&mgr)
   {
     outbound = NULL;
+    tx_ceiling_dbm = Packet::TX_POWER_UNSET;
     total_air_time = rx_air_time = 0;
     next_tx_time = ms.getMillis();
     cad_busy_start = 0;
@@ -177,6 +181,8 @@ public:
   void begin();
   void loop();
 
+  void setTxPowerCeiling(int8_t dbm) { tx_ceiling_dbm = dbm; }
+  int8_t getTxPowerCeiling() const { return tx_ceiling_dbm; }
   Packet* obtainNewPacket();
   void releasePacket(Packet* packet);
   void sendPacket(Packet* packet, uint8_t priority, uint32_t delay_millis=0);

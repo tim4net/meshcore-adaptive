@@ -49,6 +49,11 @@ public:
   uint8_t path[MAX_PATH_SIZE];
   uint8_t payload[MAX_PACKET_PAYLOAD];
   int8_t _snr;
+  // Internal, non-wire TX metadata (meshcore-adaptive). Never serialised
+  // into writeTo()/hashes. TX_POWER_UNSET means use the radio ceiling.
+  static constexpr int8_t TX_POWER_UNSET = 127;
+  int8_t tx_power_dbm = TX_POWER_UNSET;
+  bool tx_urgent = false;
 
   /**
    * \brief calculate the hash of payload + type

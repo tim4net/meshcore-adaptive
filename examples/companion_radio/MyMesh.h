@@ -67,6 +67,7 @@
 #endif
 
 #include <helpers/BaseChatMesh.h>
+#include <helpers/AdaptiveTxController.h>
 #include <helpers/TransportKeyStore.h>
 #include <helpers/MeshEventListener.h>
 
@@ -120,6 +121,12 @@ protected:
   uint32_t getDirectRetransmitDelay(const mesh::Packet *packet) override;
   uint8_t getExtraAckTransmitCount() const override;
   bool filterRecvFloodPacket(mesh::Packet* packet) override;
+  int8_t selectTxPowerForPacket(mesh::Packet* packet) override;
+  void onAckRecv(mesh::Packet* packet, uint32_t ack_crc) override;
+  int getQuickEchoState() const override { return _quick_echo_state; }
+  int8_t getAdaptiveTxDbm() const override {
+    return _prefs.adaptive_tx_enabled ? _adaptive.current() : _prefs.tx_power_dbm;
+  }
   bool allowPacketForward(const mesh::Packet* packet) override;
 
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis);
@@ -239,6 +246,23 @@ private:
   unsigned long dirty_contacts_expiry;
 
   TransportKey send_scope;
+
+  // meshcore-adaptive state (volatile; learned power never persisted)
+  AdaptiveTxController _adaptive;
+  struct PendingEcho {
+    uint8_t hash[8];
+    unsigned long deadline_ms;
+    bool active;
+    bool is_quick;
+  };
+  PendingEcho _pending_echo[4];
+  int _pending_echo_next = 0;
+  int _quick_echo_state = 0;  // 0 none 1 waiting 2 heard 3 no repeat
+  unsigned long _last_adaptive_send_ms = 0;
+  unsigned long _last_adaptive_confirm_ms = 0;
+  uint32_t _last_ack_crc_seen = 0;
+  void syncAdaptivePrefs();
+  void trackFloodEcho(mesh::Packet* pkt, bool is_quick);
 
   uint8_t cmd_frame[MAX_FRAME_SIZE + 1];
   uint8_t out_frame[MAX_FRAME_SIZE + 1];

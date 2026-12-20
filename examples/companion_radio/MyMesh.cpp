@@ -466,9 +466,71 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
 }
 
 bool MyMesh::filterRecvFloodPacket(mesh::Packet* packet) {
-  // REVISIT: try to determine which Region (from transport_codes[1]) that Sender is indicating for replies/responses
-  //    if unknown, fallback to finding Region from transport_codes[0], the 'scope' used by Sender
+  // meshcore-adaptive: a rebroadcast copy of our own flood packet is a
+  // heard-repeat confirmation. Path must be non-empty (a repeater added
+  // its hash); the packet hash excludes mutable path bytes.
+  if (packet->getPathHashCount() > 0) {
+    uint8_t hash[MAX_HASH_SIZE];
+    packet->calculatePacketHash(hash);
+    for (auto& slot : _pending_echo) {
+      if (slot.active && memcmp(slot.hash, hash, sizeof(slot.hash)) == 0) {
+        slot.active = false;
+        _adaptive.onConfirmation(packet->getSNR(), _prefs.sf, _ms->getMillis());
+        _last_adaptive_confirm_ms = _ms->getMillis();
+        if (slot.is_quick) _quick_echo_state = 2;
+        return true;  // duplicate of our own packet: do not process
+      }
+    }
+  }
   return false;
+}
+
+void MyMesh::syncAdaptivePrefs() {
+  AdaptiveTxController::Config cfg;
+  cfg.enabled = _prefs.adaptive_tx_enabled != 0;
+  cfg.floor_dbm = _prefs.adaptive_tx_floor_dbm;
+  cfg.target_margin_db = _prefs.adaptive_tx_target_margin_db;
+  _adaptive.setConfig(cfg);
+  _adaptive.reset(_prefs.tx_power_dbm, _ms->getMillis());
+  setTxPowerCeiling(_prefs.tx_power_dbm);
+}
+
+void MyMesh::trackFloodEcho(mesh::Packet* pkt, bool is_quick) {
+  uint8_t hash[MAX_HASH_SIZE];
+  pkt->calculatePacketHash(hash);
+  auto& slot = _pending_echo[_pending_echo_next];
+  _pending_echo_next = (_pending_echo_next + 1) % 4;
+  memcpy(slot.hash, hash, sizeof(slot.hash));
+  uint32_t airtime = _radio->getEstAirtimeFor(pkt->getRawLength());
+  uint32_t window = airtime * 4;
+  if (window < 6000) window = 6000;
+  if (window > 30000) window = 30000;
+  slot.deadline_ms = futureMillis(window);
+  slot.active = true;
+  slot.is_quick = is_quick;
+  if (is_quick) _quick_echo_state = 1;
+}
+
+int8_t MyMesh::selectTxPowerForPacket(mesh::Packet* packet) {
+  uint8_t type = packet->getPayloadType();
+  bool adaptable = (type == PAYLOAD_TYPE_GRP_TXT || type == PAYLOAD_TYPE_TXT_MSG);
+  if (!adaptable) return mesh::Packet::TX_POWER_UNSET;  // advert/ack/control/path: ceiling
+  int8_t pwr = _adaptive.selectPower(_ms->getMillis(), packet->tx_urgent, _prefs.isRepeatEn());
+  _last_adaptive_send_ms = _ms->getMillis();
+  if (packet->isRouteFlood() || type == PAYLOAD_TYPE_GRP_TXT) {
+    // GRP_TXT is flood by construction; route is set before stamping.
+    trackFloodEcho(packet, type == PAYLOAD_TYPE_GRP_TXT);
+  }
+  return pwr;
+}
+
+void MyMesh::onAckRecv(mesh::Packet* packet, uint32_t ack_crc) {
+  if (ack_crc != 0 && ack_crc != _last_ack_crc_seen) {
+    _last_ack_crc_seen = ack_crc;
+    _adaptive.onConfirmation(packet->getSNR(), _prefs.sf, _ms->getMillis());
+    _last_adaptive_confirm_ms = _ms->getMillis();
+  }
+  BaseChatMesh::onAckRecv(packet, ack_crc);
 }
 
 bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
@@ -882,7 +944,13 @@ uint32_t MyMesh::calcDirectTimeoutMillisFor(uint32_t pkt_airtime_millis, uint8_t
           (path_hash_count + 1));
 }
 
-void MyMesh::onSendTimeout() {}
+void MyMesh::onSendTimeout() {
+  // Direct/flood DM timeout with no confirmation since the send = loss.
+  if (_last_adaptive_send_ms != 0 &&
+      (long)(_last_adaptive_confirm_ms - _last_adaptive_send_ms) < 0) {
+    _adaptive.onLoss(_ms->getMillis());
+  }
+}
 
 MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store)
     : BaseChatMesh(radio, *new ArduinoMillis(), rng, rtc, *new StaticPoolPacketManager(16), tables),
@@ -898,6 +966,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   dirty_contacts_expiry = 0;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
+  memset(_pending_echo, 0, sizeof(_pending_echo));
   send_unscoped = false;
 
   // defaults
@@ -993,6 +1062,8 @@ void MyMesh::begin() {
 
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
   radio_driver.setTxPower(_prefs.tx_power_dbm);
+  setTxPowerCeiling(_prefs.tx_power_dbm);
+  syncAdaptivePrefs();
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
 
   board.attachDynamicPrefs(_prefs.getCustom());
@@ -1439,6 +1510,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       savePrefs();
 
       radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+      syncAdaptivePrefs();  // radio change: forget learned power
       MESH_DEBUG_PRINTLN("OK: CMD_SET_RADIO_PARAMS: f=%d, bw=%d, sf=%d, cr=%d", freq, bw, (uint32_t)sf,
                          (uint32_t)cr);
 
@@ -1456,6 +1528,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       _prefs.tx_power_dbm = power;
       savePrefs();
       radio_driver.setTxPower(_prefs.tx_power_dbm);
+      syncAdaptivePrefs();
       writeOKFrame();
     }
   } else if (cmd_frame[0] == CMD_SET_TUNING_PARAMS) {
@@ -2078,7 +2151,44 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
 
   if (_prefs.getRadioPrefs()->handleCommand(command, sender_timestamp, reply)) {  // is radio CLI command?
-    if (_prefs.getRadioPrefs()->isDirty()) { savePrefs(); }
+    if (_prefs.getRadioPrefs()->isDirty()) { savePrefs(); syncAdaptivePrefs(); }
+    return true;
+  }
+
+  // meshcore-adaptive CLI (no message/identity data in replies)
+  if (strcmp(command, "get adaptive") == 0) {
+    sprintf(reply, "> %s floor=%d margin=%d current=%d ceiling=%d losses=%d",
+            _prefs.adaptive_tx_enabled ? "on" : "off",
+            (int)_prefs.adaptive_tx_floor_dbm, (int)_prefs.adaptive_tx_target_margin_db,
+            (int)_adaptive.current(), (int)_prefs.tx_power_dbm,
+            (int)_adaptive.consecutiveLosses());
+    return true;
+  }
+  if (memcmp(command, "set adaptive ", 13) == 0) {
+    const char* v = &command[13];
+    if (strcmp(v, "on") == 0 || strcmp(v, "off") == 0) {
+      _prefs.adaptive_tx_enabled = (strcmp(v, "on") == 0) ? 1 : 0;
+      savePrefs(); syncAdaptivePrefs();
+      sprintf(reply, "> adaptive %s", v);
+    } else {
+      strcpy(reply, "Error: adaptive must be on or off");
+    }
+    return true;
+  }
+  if (memcmp(command, "set adaptive.floor ", 19) == 0) {
+    int v = atoi(&command[19]);
+    if (v < -9 || v > MAX_LORA_TX_POWER) { strcpy(reply, "Error: floor out of range"); return true; }
+    _prefs.adaptive_tx_floor_dbm = (int8_t)v;
+    savePrefs(); syncAdaptivePrefs();
+    sprintf(reply, "> adaptive.floor %d", v);
+    return true;
+  }
+  if (memcmp(command, "set adaptive.margin ", 20) == 0) {
+    int v = atoi(&command[20]);
+    if (v < 0 || v > 30) { strcpy(reply, "Error: margin out of range"); return true; }
+    _prefs.adaptive_tx_target_margin_db = (int8_t)v;
+    savePrefs(); syncAdaptivePrefs();
+    sprintf(reply, "> adaptive.margin %d", v);
     return true;
   }
 
@@ -2593,6 +2703,14 @@ void MyMesh::checkSerialInterface() {
 
 void MyMesh::loop() {
   BaseChatMesh::loop();
+
+  for (auto& slot : _pending_echo) {
+    if (slot.active && millisHasNowPassed(slot.deadline_ms)) {
+      slot.active = false;
+      _adaptive.onLoss(_ms->getMillis());
+      if (slot.is_quick && _quick_echo_state == 1) _quick_echo_state = 3;
+    }
+  }
 
   if (_cli_rescue) {
     checkCLIRescueCmd();

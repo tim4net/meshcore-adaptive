@@ -56,6 +56,16 @@ protected:
    */
   virtual bool allowPacketForward(const Packet* packet);
 
+  // meshcore-adaptive: choose internal TX power for an originated packet.
+  // Return Packet::TX_POWER_UNSET to use the ceiling. Called from
+  // sendFlood/sendDirect/sendZeroHop only when not already stamped.
+  virtual int8_t selectTxPowerForPacket(Packet* packet) { (void)packet; return Packet::TX_POWER_UNSET; }
+  void stampTxPower(Packet* packet) {
+    if (packet->tx_power_dbm == Packet::TX_POWER_UNSET) {
+      packet->tx_power_dbm = selectTxPowerForPacket(packet);
+    }
+  }
+
   /**
    * \returns  number of milliseconds delay to apply to retransmitting the given packet.
    */

@@ -124,6 +124,7 @@ struct AdvertPath {
 class HomeScreen : public UIScreen {
   enum HomePage {
     FIRST,
+    QUICK,
     RECENT,
     RADIO,
 #ifdef BLE_PIN_CODE
@@ -151,6 +152,36 @@ class HomeScreen : public UIScreen {
   NodePrefs* _node_prefs;
   uint8_t _page;
   bool _shutdown_init;
+  // meshcore-adaptive canned messages
+  uint8_t _quick_preset = 0;
+  uint8_t _quick_state = 0;  // 0 browse 1 compose 2 confirm
+  bool _quick_send_highlighted = false;  // confirm defaults to CANCEL
+  unsigned long _quick_deadline = 0;
+  static const char* quickPreset(int i) {
+    static const char* presets[5] = {"Yes", "No", "On my way", "Where are you?", "Need help"};
+    return presets[i % 5];
+  }
+  bool quickChannel(ChannelDetails& dest) {
+    return _task->getMesh()->getChannel(_node_prefs->quick_channel_idx, dest) && dest.name[0] != 0;
+  }
+  void cycleQuickChannel() {
+#ifndef MAX_GROUP_CHANNELS
+    return;
+#else
+    for (int i = 1; i <= MAX_GROUP_CHANNELS; i++) {
+      int idx = (_node_prefs->quick_channel_idx + i) % MAX_GROUP_CHANNELS;
+      ChannelDetails ch;
+      if (_task->getMesh()->getChannel(idx, ch) && ch.name[0] != 0) {
+        _node_prefs->quick_channel_idx = idx;
+        _task->getMesh()->savePrefs();
+        return;
+      }
+    }
+#endif
+  }
+public:
+  bool isQuickEditing() const { return _page == HomePage::QUICK && _quick_state != 0; }
+private:
   int recent_next_idx;
   AdvertPath recent[UI_RECENT_LIST_SIZE];
 #if UI_DISCOVER_SCREEN
@@ -303,6 +334,9 @@ public:
 #endif
 
   void poll() override {
+    if (_quick_state != 0 && millis() > _quick_deadline) {
+      _quick_state = 0;  // timeout cancels, never sends
+    }
     if (_shutdown_init && !_task->isButtonPressed()) {  // must wait for USR button to be released
       _task->shutdown();
     }
@@ -435,6 +469,43 @@ public:
             display.drawTextCentered(display.width() / 2, 43, tmp);
           }
         }
+      }
+    } else if (_page == HomePage::QUICK) {
+      display.setColor(UIColor::primary_txt);
+      display.setTextSize(1);
+      ChannelDetails ch;
+      bool have_ch = quickChannel(ch);
+      display.drawTextCentered(display.width() / 2, 20, "Quick");
+      if (!have_ch) {
+        display.setColor(UIColor::secondary_txt);
+        display.drawTextCentered(display.width() / 2, 32, "No channel set");
+        display.drawTextCentered(display.width() / 2, 53, "triple: channel");
+      } else if (_quick_state == 2) {
+        char filtered[sizeof(ch.name)];
+        display.translateUTF8ToBlocks(filtered, ch.name, sizeof(filtered));
+        display.drawTextEllipsized(0, 29, display.width(), filtered);
+        display.setColor(UIColor::secondary_txt);
+        display.drawTextEllipsized(0, 38, display.width(), quickPreset(_quick_preset));
+        display.setColor(UIColor::primary_txt);
+        display.drawTextCentered(display.width() / 2, 53,
+                                 _quick_send_highlighted ? "[ SEND ]  cancel" : "[ CANCEL ]  send");
+      } else {
+        char filtered[sizeof(ch.name)];
+        display.translateUTF8ToBlocks(filtered, ch.name, sizeof(filtered));
+        display.drawTextEllipsized(0, 29, display.width(), filtered);
+        display.setColor(UIColor::primary_txt);
+        snprintf(tmp, sizeof(tmp), "> %s", quickPreset(_quick_preset));
+        display.drawTextEllipsized(0, 38, display.width(), tmp);
+        display.setColor(UIColor::secondary_txt);
+        if (_quick_state == 0) {
+          int echo = _task->getMesh()->getQuickEchoState();
+          const char* status = echo == 1 ? "waiting repeat" : echo == 2 ? "Heard repeat" :
+                               echo == 3 ? "No repeat heard" : "hold: compose";
+          snprintf(tmp, sizeof(tmp), "%s  TX %ddBm", status, (int)_task->getMesh()->getAdaptiveTxDbm());
+        } else {
+          snprintf(tmp, sizeof(tmp), "click preset, hold ok");
+        }
+        display.drawTextCentered(display.width() / 2, 53, tmp);
       }
     } else if (_page == HomePage::RECENT) {
       display.setColor(UIColor::primary_txt);
@@ -691,6 +762,61 @@ public:
   }
 
   bool handleInput(char c) override {
+    if (_page == HomePage::QUICK && _quick_state != 0) {
+      _quick_deadline = millis() + 10000;
+      if (c == KEY_SELECT) {  // triple-click: change channel
+        cycleQuickChannel();
+        return true;
+      }
+      if (_quick_state == 1) {  // compose
+        if (c == KEY_NEXT || c == KEY_RIGHT) {
+          _quick_preset = (_quick_preset + 1) % 5;
+          return true;
+        }
+        if (c == KEY_LEFT || c == KEY_PREV) {
+          _quick_preset = (_quick_preset + 4) % 5;
+          return true;
+        }
+        if (c == KEY_ENTER) {
+          _quick_state = 2;
+          _quick_send_highlighted = false;  // default CANCEL
+          return true;
+        }
+      } else {  // confirm
+        if (c == KEY_NEXT || c == KEY_RIGHT || c == KEY_LEFT || c == KEY_PREV) {
+          _quick_send_highlighted = !_quick_send_highlighted;
+          return true;
+        }
+        if (c == KEY_ENTER) {
+          _quick_state = 0;
+          if (_quick_send_highlighted) {
+            ChannelDetails ch;
+            if (quickChannel(ch)) {
+              bool urgent = (_quick_preset == 4);  // Need help: ceiling
+              bool ok = _task->getMesh()->sendGroupMessage(
+                  _rtc->getCurrentTime(), ch.channel, _node_prefs->node_name,
+                  quickPreset(_quick_preset), strlen(quickPreset(_quick_preset)), urgent);
+              _task->showAlert(ok ? "Sent" : "Send failed", 1000);
+            } else {
+              _task->showAlert("No channel", 1000);
+            }
+          }
+          return true;
+        }
+      }
+      return true;
+    }
+    if (c == KEY_ENTER && _page == HomePage::QUICK) {
+      ChannelDetails ch;
+      if (!quickChannel(ch)) cycleQuickChannel();
+      _quick_state = 1;
+      _quick_deadline = millis() + 10000;
+      return true;
+    }
+    if (c == KEY_SELECT && _page == HomePage::QUICK) {
+      cycleQuickChannel();
+      return true;
+    }
     if (c == KEY_LEFT || c == KEY_PREV) {
       _page = (_page + HomePage::Count - 1) % HomePage::Count;
       return true;
@@ -1318,6 +1444,9 @@ char UITask::handleDoubleClick(char c) {
 char UITask::handleTripleClick(char c) {
   MESH_DEBUG_PRINTLN("UITask: triple click triggered");
   checkDisplayOn(c);
+  if (curr == home && ((HomeScreen*)home)->isQuickEditing()) {
+    return c;  // Quick page: triple-click changes channel
+  }
   toggleBuzzer();
   c = 0;
   return c;

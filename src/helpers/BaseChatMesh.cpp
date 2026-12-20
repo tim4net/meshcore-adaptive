@@ -527,7 +527,7 @@ int  BaseChatMesh::sendCommandData(const ContactInfo& recipient, uint32_t timest
   return rc;
 }
 
-bool BaseChatMesh::sendGroupMessage(uint32_t timestamp, mesh::GroupChannel& channel, const char* sender_name, const char* text, int text_len) {
+bool BaseChatMesh::sendGroupMessage(uint32_t timestamp, mesh::GroupChannel& channel, const char* sender_name, const char* text, int text_len, bool urgent) {
   if (text_len < 0) {   // memcpy() below would read this as a size_t, so clamping cannot catch it
     MESH_DEBUG_PRINTLN("sendGroupMessage: invalid negative text_len=%d", text_len);
     return false;
@@ -547,6 +547,7 @@ bool BaseChatMesh::sendGroupMessage(uint32_t timestamp, mesh::GroupChannel& chan
 
   auto pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, channel, temp, 5 + prefix_len + text_len);
   if (pkt) {
+    pkt->tx_urgent = urgent;
     sendFloodScoped(channel, pkt);
     return true;
   }

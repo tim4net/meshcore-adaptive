@@ -147,6 +147,8 @@ void Dispatcher::loop() {
 }
 
 bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
+  pkt->tx_power_dbm = Packet::TX_POWER_UNSET;  // received/forwarded: ceiling
+  pkt->tx_urgent = false;
   int i = 0;
 
   pkt->header = raw[i++];
@@ -265,6 +267,8 @@ void Dispatcher::processRecvPacket(Packet* pkt) {
   } else if (action == ACTION_MANUAL_HOLD) {
     // sub-class is wanting to manually hold Packet instance, and call releasePacket() at appropriate time
   } else {   // ACTION_RETRANSMIT*
+    pkt->tx_power_dbm = Packet::TX_POWER_UNSET;  // forwarding uses ceiling
+    pkt->tx_urgent = false;
     uint8_t priority = (action >> 24) - 1;
     uint32_t _delay = action & 0xFFFFFF;
 
@@ -324,6 +328,16 @@ void Dispatcher::checkSend() {
     } else {
       memcpy(&raw[len], outbound->payload, outbound->payload_len); len += outbound->payload_len;
 
+      // Per-packet TX power (meshcore-adaptive): stamped power wins,
+      // otherwise the role ceiling. Roles that set neither are unchanged.
+      {
+        int8_t pwr = outbound->tx_power_dbm;
+        if (pwr == Packet::TX_POWER_UNSET) pwr = tx_ceiling_dbm;
+        if (pwr != Packet::TX_POWER_UNSET) {
+          if (tx_ceiling_dbm != Packet::TX_POWER_UNSET && pwr > tx_ceiling_dbm) pwr = tx_ceiling_dbm;
+          _radio->setTxPower(pwr);
+        }
+      }
       uint32_t max_airtime = _radio->getEstAirtimeFor(len)*3/2;
       outbound_start = _ms->getMillis();
       bool success = _radio->startSendRaw(raw, len);
@@ -360,6 +374,8 @@ Packet* Dispatcher::obtainNewPacket() {
   } else {
     pkt->payload_len = pkt->path_len = 0;
     pkt->_snr = 0;
+    pkt->tx_power_dbm = Packet::TX_POWER_UNSET;
+    pkt->tx_urgent = false;
   }
   return pkt;
 }

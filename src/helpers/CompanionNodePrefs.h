@@ -54,6 +54,11 @@ public:
   char default_scope_name[31];
   uint8_t default_scope_key[16];
   float tz_offset = 0;
+  // meshcore-adaptive (opt-in, default off)
+  uint8_t adaptive_tx_enabled = 0;
+  int8_t adaptive_tx_floor_dbm = 2;
+  int8_t adaptive_tx_target_margin_db = 12;
+  uint8_t quick_channel_idx = 0;  // remembered canned-message channel
   float adc_multiplier = 0;   // battery ADC multiplier, 0 = board default
 #ifdef ENABLE_WIFI_INTERFACE
   #ifndef WIFI_SSID
@@ -234,6 +239,10 @@ private:
       def("tel_loc", _parent->telemetry_mode_loc);
       def("tel_env", _parent->telemetry_mode_env);
       def("tz_offset", _parent->tz_offset);
+      def("ad_tx_en", _parent->adaptive_tx_enabled);
+      def("ad_tx_floor", _parent->adaptive_tx_floor_dbm);
+      def("ad_tx_margin", _parent->adaptive_tx_target_margin_db);
+      def("quick_ch", _parent->quick_channel_idx);
       def("adc_mult", _parent->adc_multiplier);
     }
   public:
