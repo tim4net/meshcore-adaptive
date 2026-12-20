@@ -56,3 +56,28 @@ Before any public push:
    the project owner.
 
 The public fork is `tim4net/meshcore-adaptive`; implementation branch `adaptive-v1.19` starts from `companion-v1.19.0`.
+
+
+## Automated upstream check
+
+`.github/workflows/upstream-sync.yml` runs weekly (Mondays 06:17 UTC)
+and on manual dispatch. It:
+
+1. fetches tags from `meshcore-dev/MeshCore` and finds the latest
+   `companion-v*` tag;
+2. exits quietly if the base branch (`adaptive-v1.19`) already
+   contains that tag, or if an open PR/issue/sync branch for it
+   already exists;
+3. otherwise attempts `git merge <tag>` on a new
+   `upstream-sync/<tag>` branch;
+4. on a clean merge, pushes the branch and opens a PR against the
+   base branch for human review — it never merges to the base branch
+   itself and never force-pushes;
+5. on conflict, aborts the merge, pushes nothing, and opens an issue
+   listing the conflicted files for a human to sync manually.
+
+Only the built-in `GITHUB_TOKEN` is used (contents/pull-requests/
+issues write). No other secrets, credentials, or personal data are
+involved. A human must review every sync PR, confirm CI (unit tests
+plus Heltec V4 companion builds via `pr-build-check.yml`), and
+bench-test before any release.

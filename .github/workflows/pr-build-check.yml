@@ -2,7 +2,7 @@ name: PR Build Check
 
 on:
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, adaptive-v1.19]
     paths:
       - 'src/**'
       - 'examples/**'
@@ -10,7 +10,7 @@ on:
       - 'platformio.ini'
       - '.github/workflows/pr-build-check.yml'
   push:
-    branches: [main, dev]
+    branches: [main, dev, adaptive-v1.19]
     paths:
       - 'src/**'
       - 'examples/**'
@@ -27,6 +27,8 @@ jobs:
         environment:
           # ESP32-S3 (most common platform)
           - Heltec_v3_companion_radio_ble
+          - heltec_v4_companion_radio_ble
+          - heltec_v4_companion_radio_usb
           - Heltec_v3_repeater
           - Heltec_v3_room_server
           # nRF52
