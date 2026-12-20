@@ -10,8 +10,12 @@ companion firmware for handheld nodes, adding:
    one button, without a phone, keyboard, or full standalone operating
    system.
 
-Status: **design scaffold only**. No firmware build, release, or hardware
-claim is made yet.
+Status: **implemented and bench-verified** on Heltec V4 (branch
+`adaptive-v1.19`, based on upstream `companion-v1.19.0`): adaptive TX
+stepped down from the configured ceiling on heard-repeat confirmations
+with no losses in bench tests, and the stock UI gained a Quick canned-
+message page. Adaptive TX is opt-in (`set adaptive on` via CLI) and
+defaults off. No release is published yet.
 
 ## Why
 
