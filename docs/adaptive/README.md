@@ -64,3 +64,9 @@ power and steps up when confirmation is missing.
 
 MIT. MeshCore is MIT licensed; upstream copyright and permission notices must
 be retained in every copy or substantial portion. See upstream `license.txt` in the repository root and `NOTICE`.
+
+Upstream tracking is automated: a weekly GitHub Actions check
+(`.github/workflows/upstream-sync.yml`) looks for newer upstream
+companion tags, attempts the merge on a sync branch, and opens a PR
+for human review (or an issue on conflict). It never merges or
+force-pushes on its own. See [Upstream tracking](UPSTREAM.md).
