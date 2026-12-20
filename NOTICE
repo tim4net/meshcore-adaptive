@@ -1,0 +1,9 @@
+meshcore-adaptive is a fork of MeshCore.
+
+MeshCore is copyright Scott Powell / rippleradios.com and is distributed
+under the MIT License. The upstream license text and copyright notice must be
+retained in all copies or substantial portions of the software.
+
+Third-party libraries and board support files retain their own copyright and
+license notices. Record any code imported from another project here, with its
+source and license, before distribution.
