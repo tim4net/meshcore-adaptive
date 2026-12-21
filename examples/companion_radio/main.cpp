@@ -228,8 +228,8 @@ void setup() {
     strcpy(wifi_pwd, the_mesh.getNodePrefs()->wifi_pwd);
   }
   // only start wifi if enabled and ssid is not empty
-  wifi_enabled = the_mesh.getNodePrefs()->wifi_enabled;
-  if (wifi_enabled && wifi_ssid[0]) {
+  wifi_enabled = the_mesh.getNodePrefs()->wifi_enabled && wifi_ssid[0];
+  if (wifi_enabled) {
 #if defined(ESP32)
     board.setInhibitSleep(true);   // prevent sleep when WiFi is active
     WiFi.setAutoReconnect(true);
@@ -277,6 +277,8 @@ void setup() {
 #endif
 
 #ifdef HAS_ESP_MDNS
+  // Battery (meshcore-adaptive): mDNS only when WiFi actually started.
+  if (wifi_enabled) {
   const char* nodeName = the_mesh.getNodeName();
 
   // "meshcore_" prefix + sanitized node name, capped at 63 chars (max DNS label length)
@@ -303,6 +305,7 @@ void setup() {
     MDNS.addServiceTxt("meshcore", "tcp", "protocol-version", (const char*)protocol);
     MDNS.addServiceTxt("meshcore", "tcp", "build-date", __DATE__);
     MDNS.addServiceTxt("meshcore", "tcp", "build-time", __TIME__);
+  }
   }
 #endif
 
@@ -366,6 +369,12 @@ void loop() {
   if (!the_mesh.hasPendingWork()) {
 #if defined(NRF52_PLATFORM)
     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
+#elif defined(ESP32)
+    // Battery (meshcore-adaptive): yield 1 ms when nothing is queued so
+    // FreeRTOS/BLE tasks run instead of busy-spinning. This is not light
+    // sleep; automatic light sleep with BLE modem sleep is phase 2 and
+    // needs bench measurement first.
+    delay(1);
 #endif
   }
 

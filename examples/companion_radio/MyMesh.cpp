@@ -490,12 +490,15 @@ void MyMesh::syncAdaptivePrefs() {
   cfg.enabled = _prefs.adaptive_tx_enabled != 0;
   cfg.floor_dbm = _prefs.adaptive_tx_floor_dbm;
   cfg.target_margin_db = _prefs.adaptive_tx_target_margin_db;
+  cfg.hybrid_enabled = _prefs.adaptive_tx_hybrid_enabled != 0;
+  cfg.hybrid_start_dbm = _prefs.adaptive_tx_hybrid_start_dbm;
   _adaptive.setConfig(cfg);
   _adaptive.reset(_prefs.tx_power_dbm, _ms->getMillis());
   setTxPowerCeiling(_prefs.tx_power_dbm);
 }
 
-void MyMesh::trackFloodEcho(mesh::Packet* pkt, bool is_quick) {
+void MyMesh::trackFloodEcho(mesh::Packet* pkt, bool is_quick, int8_t power_dbm,
+                            uint8_t attempt, bool allow_retry) {
   uint8_t hash[MAX_HASH_SIZE];
   pkt->calculatePacketHash(hash);
   auto& slot = _pending_echo[_pending_echo_next];
@@ -508,7 +511,46 @@ void MyMesh::trackFloodEcho(mesh::Packet* pkt, bool is_quick) {
   slot.deadline_ms = futureMillis(window);
   slot.active = true;
   slot.is_quick = is_quick;
+  slot.retry_len = 0;
+  slot.retry_power_dbm = power_dbm;
+  slot.retry_attempt = attempt;
+  if (allow_retry && _adaptive.hybridEnabled() && !pkt->tx_urgent &&
+      !_prefs.isRepeatEn() && power_dbm != mesh::Packet::TX_POWER_UNSET &&
+      power_dbm < _prefs.tx_power_dbm) {
+    // Keep the exact originated packet for a possible escalated resend.
+    // The packet hash excludes mutable path bytes, so the resend is the
+    // same message; nodes that already saw it suppress the duplicate.
+    slot.retry_len = pkt->writeTo(slot.retry_raw);
+  }
   if (is_quick) _quick_echo_state = 1;
+}
+
+bool MyMesh::resendHybridEcho(PendingEcho& slot) {
+  if (slot.retry_len == 0 || !_adaptive.hybridEnabled() || _prefs.isRepeatEn()) {
+    return false;
+  }
+  int8_t next = _adaptive.escalationPower(slot.retry_power_dbm, slot.retry_attempt);
+  if (next <= slot.retry_power_dbm && next < _prefs.tx_power_dbm) return false;
+  mesh::Packet* pkt = obtainNewPacket();
+  if (pkt == NULL) return false;
+  if (!pkt->readFrom(slot.retry_raw, slot.retry_len)) {
+    releasePacket(pkt);
+    return false;
+  }
+  bool is_quick = slot.is_quick;
+  uint8_t attempt = slot.retry_attempt + 1;
+  pkt->tx_power_dbm = next;  // pre-stamped: selectTxPowerForPacket is skipped
+  pkt->tx_urgent = false;
+  // Track before queueing so the new echo window replaces this slot.
+  trackFloodEcho(pkt, is_quick, next, attempt, true);
+  _last_adaptive_send_ms = _ms->getMillis();
+  if (pkt->hasTransportCodes()) {
+    uint16_t codes[2] = {pkt->transport_codes[0], pkt->transport_codes[1]};
+    sendFlood(pkt, codes, (uint32_t)0, _prefs.path_hash_mode + 1);
+  } else {
+    sendFlood(pkt, (uint32_t)0, _prefs.path_hash_mode + 1);
+  }
+  return true;
 }
 
 int8_t MyMesh::selectTxPowerForPacket(mesh::Packet* packet) {
@@ -519,7 +561,10 @@ int8_t MyMesh::selectTxPowerForPacket(mesh::Packet* packet) {
   _last_adaptive_send_ms = _ms->getMillis();
   if (packet->isRouteFlood() || type == PAYLOAD_TYPE_GRP_TXT) {
     // GRP_TXT is flood by construction; route is set before stamping.
-    trackFloodEcho(packet, type == PAYLOAD_TYPE_GRP_TXT);
+    // Hybrid automatic resend applies to channel flood text only; direct
+    // messages keep app retry, which picks up the escalated power.
+    trackFloodEcho(packet, type == PAYLOAD_TYPE_GRP_TXT, pwr, 1,
+                   type == PAYLOAD_TYPE_GRP_TXT);
   }
   return pwr;
 }
@@ -2157,11 +2202,13 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
 
   // meshcore-adaptive CLI (no message/identity data in replies)
   if (strcmp(command, "get adaptive") == 0) {
-    sprintf(reply, "> %s floor=%d margin=%d current=%d ceiling=%d losses=%d",
+    sprintf(reply, "> %s floor=%d margin=%d current=%d ceiling=%d losses=%d hybrid=%s hybrid_start=%d",
             _prefs.adaptive_tx_enabled ? "on" : "off",
             (int)_prefs.adaptive_tx_floor_dbm, (int)_prefs.adaptive_tx_target_margin_db,
             (int)_adaptive.current(), (int)_prefs.tx_power_dbm,
-            (int)_adaptive.consecutiveLosses());
+            (int)_adaptive.consecutiveLosses(),
+            _prefs.adaptive_tx_hybrid_enabled ? "on" : "off",
+            (int)_prefs.adaptive_tx_hybrid_start_dbm);
     return true;
   }
   if (memcmp(command, "set adaptive ", 13) == 0) {
@@ -2189,6 +2236,25 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     _prefs.adaptive_tx_target_margin_db = (int8_t)v;
     savePrefs(); syncAdaptivePrefs();
     sprintf(reply, "> adaptive.margin %d", v);
+    return true;
+  }
+  if (memcmp(command, "set adaptive.hybrid ", 20) == 0) {
+    const char* v = &command[20];
+    if (strcmp(v, "on") == 0 || strcmp(v, "off") == 0) {
+      _prefs.adaptive_tx_hybrid_enabled = (strcmp(v, "on") == 0) ? 1 : 0;
+      savePrefs(); syncAdaptivePrefs();
+      sprintf(reply, "> adaptive.hybrid %s", v);
+    } else {
+      strcpy(reply, "Error: adaptive.hybrid must be on or off");
+    }
+    return true;
+  }
+  if (memcmp(command, "set adaptive.hybrid_start ", 26) == 0) {
+    int v = atoi(&command[26]);
+    if (v < -9 || v > MAX_LORA_TX_POWER) { strcpy(reply, "Error: hybrid_start out of range"); return true; }
+    _prefs.adaptive_tx_hybrid_start_dbm = (int8_t)v;
+    savePrefs(); syncAdaptivePrefs();
+    sprintf(reply, "> adaptive.hybrid_start %d", v);
     return true;
   }
 
@@ -2708,7 +2774,12 @@ void MyMesh::loop() {
     if (slot.active && millisHasNowPassed(slot.deadline_ms)) {
       slot.active = false;
       _adaptive.onLoss(_ms->getMillis());
-      if (slot.is_quick && _quick_echo_state == 1) _quick_echo_state = 3;
+      // Hybrid mode: resend the same flood packet hotter until a repeat
+      // is heard or the ceiling attempt also misses. Quick state stays
+      // "waiting" across resends; only a final miss reports no repeat.
+      if (!resendHybridEcho(slot)) {
+        if (slot.is_quick && _quick_echo_state == 1) _quick_echo_state = 3;
+      }
     }
   }
 

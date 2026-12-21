@@ -33,6 +33,8 @@ Persist only user preferences:
 adaptive_tx_enabled = false
 adaptive_tx_floor_dbm = 2
 adaptive_tx_target_margin_db = 12
+adaptive_tx_hybrid_enabled = false
+adaptive_tx_hybrid_start_dbm = 12
 ```
 
 Keep volatile:
@@ -97,6 +99,28 @@ any confirmation:        consecutive_losses = 0
 Loss is ambiguous — collision, duty-cycle delay, scope mismatch, repeater
 policy, or a peer being offline can look like insufficient power — so the
 controller must not oscillate downward immediately after a loss.
+
+## Hybrid start-low/escalate (opt-in, default off)
+
+Sparse messaging means the controller mostly lives in cold start.
+Hybrid mode (`set adaptive.hybrid on`, start power
+`set adaptive.hybrid_start 12`) trades a possible failed first attempt
+for not spending ceiling power on the common good-coverage case:
+
+- Recent confirmation: start at the remembered learned power.
+- No recent confirmation (boot, or confirmation older than 60
+  minutes): start at the hybrid start power, clamped to
+  [floor, ceiling].
+- Channel/flood text with no heard repeat before the echo deadline is
+  resent as the same packet at +6 dB per miss; the fourth
+  transmission always uses the ceiling. Nodes that already saw the
+  packet suppress the duplicate.
+- Direct messages keep app retry; the retry picks up the escalated
+  power after the ACK-timeout loss.
+- Urgent, advert, control, and forwarding traffic always uses the
+  ceiling and never resends.
+
+Default off until drive-tested. See [BATTERY.md](BATTERY.md).
 
 ## Always-ceiling traffic
 

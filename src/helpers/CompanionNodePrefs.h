@@ -58,6 +58,8 @@ public:
   uint8_t adaptive_tx_enabled = 0;
   int8_t adaptive_tx_floor_dbm = 2;
   int8_t adaptive_tx_target_margin_db = 12;
+  uint8_t adaptive_tx_hybrid_enabled = 0;  // start-low/escalate, default off
+  int8_t adaptive_tx_hybrid_start_dbm = 12;
   uint8_t quick_channel_idx = 0;  // remembered canned-message channel
   float adc_multiplier = 0;   // battery ADC multiplier, 0 = board default
 #ifdef ENABLE_WIFI_INTERFACE
@@ -66,7 +68,13 @@ public:
   #endif
   char wifi_ssid[33] = {0};   // if empty, the compile-time WIFI_SSID is used
   char wifi_pwd[64] = {0};
+#if defined(BLE_PIN_CODE)
+  // BLE companion builds default WiFi off for battery: WiFi/mDNS must be
+  // explicitly enabled (set wifi.enabled 1) instead of starting by default.
+  uint8_t wifi_enabled = 0;
+#else
   uint8_t wifi_enabled = 1; // enabled by default to allow wifi only builds to work. wifi won't be started if ssid is empty
+#endif
   // use ssid from prefs, or fallback to ssid from build flags
   const char* getWifiSSID() const { return wifi_ssid[0] ? wifi_ssid : WIFI_SSID; }
 #endif
@@ -242,6 +250,8 @@ private:
       def("ad_tx_en", _parent->adaptive_tx_enabled);
       def("ad_tx_floor", _parent->adaptive_tx_floor_dbm);
       def("ad_tx_margin", _parent->adaptive_tx_target_margin_db);
+      def("ad_tx_hybrid", _parent->adaptive_tx_hybrid_enabled);
+      def("ad_tx_hybrid_start", _parent->adaptive_tx_hybrid_start_dbm);
       def("quick_ch", _parent->quick_channel_idx);
       def("adc_mult", _parent->adc_multiplier);
     }

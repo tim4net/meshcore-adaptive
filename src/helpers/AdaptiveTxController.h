@@ -14,6 +14,12 @@ public:
     bool enabled = false;
     int8_t floor_dbm = 2;
     int8_t target_margin_db = 12;
+    // Hybrid start-low/escalate mode (opt-in, default off): with no recent
+    // confirmation, start at hybrid_start_dbm instead of the ceiling and
+    // escalate fast on loss. The caller resends flood packets; see
+    // escalationPower(). Urgent/forwarding traffic still uses the ceiling.
+    bool hybrid_enabled = false;
+    int8_t hybrid_start_dbm = 12;
   };
 
   AdaptiveTxController() { reset(0, 0); }
@@ -50,15 +56,26 @@ public:
   // Select power for the next originated packet. Urgent traffic and
   // forwarding always use the ceiling.
   int8_t selectPower(uint32_t now_ms, bool urgent = false, bool forwarding = false) {
-    if (!_cfg.enabled || urgent || forwarding || !_has_confirmation) {
+    if (!_cfg.enabled || urgent || forwarding) {
       return _ceiling_dbm;
+    }
+    if (!_has_confirmation) {
+      if (!_cfg.hybrid_enabled) return _ceiling_dbm;
+      // Hybrid cold start: remembered power is gone (or never existed),
+      // so start mid-range and let loss escalation walk up to ceiling.
+      _current_dbm = hybridStart();
+      return _current_dbm;
     }
     uint32_t age = now_ms - _last_confirmation_ms;  // unsigned wrap-safe
     if (age > 60UL * 60UL * 1000UL) {
-      _current_dbm = _ceiling_dbm;
       _has_confirmation = false;
       _has_ewma = false;
       _consecutive_losses = 0;
+      if (_cfg.hybrid_enabled) {
+        _current_dbm = hybridStart();
+        return _current_dbm;
+      }
+      _current_dbm = _ceiling_dbm;
       return _ceiling_dbm;
     }
     if (age > 15UL * 60UL * 1000UL) {
@@ -100,11 +117,32 @@ public:
     clampCurrent();
   }
 
+  // Power for a hybrid resend after a loss at power_dbm. attempt is the
+  // 1-based index of the transmission that just failed; the fourth
+  // transmission always uses the ceiling, so a remembered floor start
+  // walks e.g. 2 -> 8 -> 14 -> ceiling and a mid start 12 -> 18 -> ceiling.
+  int8_t escalationPower(int8_t power_dbm, uint8_t attempt) const {
+    if (!_cfg.enabled || !_cfg.hybrid_enabled) return _ceiling_dbm;
+    if (attempt >= 3) return _ceiling_dbm;
+    int16_t next = (int16_t)power_dbm + 6;
+    if (next > _ceiling_dbm) next = _ceiling_dbm;
+    int8_t lo = _cfg.floor_dbm;
+    if (lo > _ceiling_dbm) lo = _ceiling_dbm;
+    if (next < lo) next = lo;
+    return (int8_t)next;
+  }
+
+  bool hybridEnabled() const { return _cfg.enabled && _cfg.hybrid_enabled; }
+
   void onLoss(uint32_t now_ms) {
     (void)now_ms;
     if (_consecutive_losses < 255) _consecutive_losses++;
     if (!_cfg.enabled) return;
-    if (_consecutive_losses >= 2) {
+    if (_cfg.hybrid_enabled) {
+      // Fast escalation: the resend (flood) or the app retry (direct)
+      // goes out 6 dB hotter, capped at the ceiling.
+      _current_dbm = escalationPower(_current_dbm, _consecutive_losses);
+    } else if (_consecutive_losses >= 2) {
       _current_dbm = _ceiling_dbm;
     } else {
       _current_dbm = (int8_t)((int16_t)_current_dbm + 4);
@@ -113,6 +151,15 @@ public:
   }
 
 private:
+  int8_t hybridStart() const {
+    int16_t start = _cfg.hybrid_start_dbm;
+    int8_t lo = _cfg.floor_dbm;
+    if (lo > _ceiling_dbm) lo = _ceiling_dbm;
+    if (start < lo) start = lo;
+    if (start > _ceiling_dbm) start = _ceiling_dbm;
+    return (int8_t)start;
+  }
+
   void clampCurrent() {
     int8_t lo = _cfg.floor_dbm;
     if (lo > _ceiling_dbm) lo = _ceiling_dbm;

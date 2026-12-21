@@ -92,6 +92,62 @@ TEST(AdaptiveTx, CeilingChangeResets) {
   EXPECT_FALSE(c.hasConfirmation());
 }
 
+static AdaptiveTxController makeHybrid(int8_t ceiling = 22, int8_t start = 12) {
+  AdaptiveTxController c;
+  AdaptiveTxController::Config cfg;
+  cfg.enabled = true;
+  cfg.floor_dbm = 2;
+  cfg.target_margin_db = 12;
+  cfg.hybrid_enabled = true;
+  cfg.hybrid_start_dbm = start;
+  c.setConfig(cfg);
+  c.reset(ceiling, 0);
+  return c;
+}
+
+TEST(AdaptiveTx, HybridColdStartMidAndEscalates) {
+  auto c = makeHybrid();
+  EXPECT_EQ(c.selectPower(0), 12);          // no confirmation: mid start
+  EXPECT_EQ(c.escalationPower(12, 1), 18);  // first miss: +6
+  EXPECT_EQ(c.escalationPower(18, 2), 22);  // second miss: ceiling
+  EXPECT_EQ(c.escalationPower(14, 3), 22);  // fourth transmission: ceiling
+  c.onLoss(1000);
+  EXPECT_EQ(c.current(), 18);
+  c.onLoss(2000);
+  EXPECT_EQ(c.current(), 22);
+}
+
+TEST(AdaptiveTx, HybridRememberedPowerThenStaleMid) {
+  auto c = makeHybrid();
+  c.onConfirmation(11.5f, 9, 1000);
+  c.onConfirmation(11.5f, 9, 2000);
+  EXPECT_EQ(c.selectPower(3000), 18);  // remembered learned power
+  uint32_t expired = 2000 + 61UL * 60UL * 1000UL;
+  EXPECT_EQ(c.selectPower(expired), 12);  // stale: back to mid start
+  EXPECT_FALSE(c.hasConfirmation());
+}
+
+TEST(AdaptiveTx, HybridUrgentForwardingAndDisabledCeiling) {
+  auto c = makeHybrid();
+  EXPECT_EQ(c.selectPower(0, true), 22);
+  EXPECT_EQ(c.selectPower(0, false, true), 22);
+  AdaptiveTxController off;
+  AdaptiveTxController::Config cfg;
+  cfg.enabled = false;
+  cfg.hybrid_enabled = true;
+  off.setConfig(cfg);
+  off.reset(22, 0);
+  EXPECT_EQ(off.selectPower(0), 22);
+  EXPECT_FALSE(off.hybridEnabled());
+}
+
+TEST(AdaptiveTx, HybridStartClampedToFloorAndCeiling) {
+  auto low = makeHybrid(22, -9);
+  EXPECT_EQ(low.selectPower(0), 2);
+  auto high = makeHybrid(14, 20);
+  EXPECT_EQ(high.selectPower(0), 14);
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

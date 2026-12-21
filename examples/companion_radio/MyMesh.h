@@ -254,6 +254,13 @@ private:
     unsigned long deadline_ms;
     bool active;
     bool is_quick;
+    // Hybrid resend state: raw originated flood packet, re-sent at an
+    // escalated power if no heard repeat arrives before the deadline.
+    // retry_len is 0 when hybrid resend does not apply to this packet.
+    uint8_t retry_raw[MAX_TRANS_UNIT];
+    uint8_t retry_len;
+    int8_t retry_power_dbm;
+    uint8_t retry_attempt;  // 1-based index of the last transmission
   };
   PendingEcho _pending_echo[4];
   int _pending_echo_next = 0;
@@ -262,7 +269,9 @@ private:
   unsigned long _last_adaptive_confirm_ms = 0;
   uint32_t _last_ack_crc_seen = 0;
   void syncAdaptivePrefs();
-  void trackFloodEcho(mesh::Packet* pkt, bool is_quick);
+  void trackFloodEcho(mesh::Packet* pkt, bool is_quick, int8_t power_dbm = mesh::Packet::TX_POWER_UNSET,
+                      uint8_t attempt = 1, bool allow_retry = false);
+  bool resendHybridEcho(PendingEcho& slot);
 
   uint8_t cmd_frame[MAX_FRAME_SIZE + 1];
   uint8_t out_frame[MAX_FRAME_SIZE + 1];

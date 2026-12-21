@@ -95,6 +95,10 @@ void SerialBLEInterface::onConnect(BLEServer* pServer) {
 void SerialBLEInterface::onConnect(BLEServer* pServer, esp_ble_gatts_cb_param_t *param) {
   BLE_DEBUG_PRINTLN("onConnect(), conn_id=%d, mtu=%d", param->connect.conn_id, pServer->getPeerMTU(param->connect.conn_id));
   last_conn_id = param->connect.conn_id;
+  // Battery (meshcore-adaptive): request a relaxed connection interval
+  // (24-48 x 1.25 ms = 30-60 ms, latency 0, 4 s supervision timeout).
+  // The phone may counter with its own parameters; that is harmless.
+  pServer->updateConnParams(param->connect.remote_bda, 24, 48, 0, 400);
 }
 
 void SerialBLEInterface::onMtuChanged(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) {
@@ -145,9 +149,11 @@ void SerialBLEInterface::enable() {
   pService->start();
 
   // Start advertising
-
-  //pServer->getAdvertising()->setMinInterval(500);
-  //pServer->getAdvertising()->setMaxInterval(1000);
+  // Battery (meshcore-adaptive): advertise at 500-1000 x 0.625 ms
+  // (about 312-625 ms) instead of the fast stack default. Discovery
+  // still lands in about a second; idle advertising current drops.
+  pServer->getAdvertising()->setMinInterval(500);
+  pServer->getAdvertising()->setMaxInterval(1000);
 
   pServer->getAdvertising()->start();
   adv_restart_time = 0;
@@ -221,8 +227,8 @@ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
 
       BLE_DEBUG_PRINTLN("SerialBLEInterface -> disconnecting...");
 
-      //pServer->getAdvertising()->setMinInterval(500);
-      //pServer->getAdvertising()->setMaxInterval(1000);
+      pServer->getAdvertising()->setMinInterval(500);
+      pServer->getAdvertising()->setMaxInterval(1000);
 
       adv_restart_time = millis() + ADVERT_RESTART_DELAY;
     } else {

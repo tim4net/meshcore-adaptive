@@ -1,0 +1,94 @@
+# Battery audit and settings
+
+Idle draw is the battery story on a companion handheld, not transmit
+power. The radio spends its life listening with BLE up; a one-second
+transmit is a rounding error next to an idle hour. Adaptive TX helps
+during active back-and-forth, but the wins that matter are BLE
+advertising/connection parameters, idle yield, and keeping WiFi/mDNS
+from starting accidentally.
+
+Impact figures below are vendor/datasheet class, not measured on a
+specific unit. A current-meter bench test (idle, screen off, BLE
+connected and disconnected, before/after) should gate any battery-life
+claim.
+
+## Implemented
+
+- **BLE advertising interval** (ESP32): 500-1000 x 0.625 ms (about
+  312-625 ms) on enable and on disconnect-restart, instead of the fast
+  stack default. Discovery still lands in about a second.
+- **BLE connection parameters** (ESP32): on connect, request a
+  30-60 ms connection interval, slave latency 0, 4 s supervision
+  timeout. The phone may counter with its own parameters; harmless.
+- **WiFi/mDNS guard**: BLE companion builds default `wifi_enabled` to
+  off, and mDNS starts only when WiFi actually started. WiFi-only
+  builds keep the enabled default. Note: units provisioned before this
+  change may have `wifi_enabled=1` saved in prefs; set
+  `wifi.enabled 0` explicitly on those.
+- **Idle yield** (ESP32): the companion loop delays 1 ms when no
+  outbound work is queued, letting FreeRTOS/BLE tasks run instead of
+  busy-spinning. This is not light sleep.
+- **BLE debug logging** removed from the Heltec V4 BLE companion builds.
+- **Adaptive TX**: floor 2 dBm, target margin 12 dB, at most -2 dB per
+  confirmation, fast step-up on loss, urgent/advert/forwarding always
+  at the configured ceiling. The Heltec FEM power amplifier stays in
+  full-PA mode on TX, so chip-power step-downs do not cut TX current
+  proportionally to dB.
+
+## Hybrid start-low/escalate (opt-in, default off)
+
+Sparse messaging means adaptive TX mostly lives in cold start: the
+first message after silence has no fresh evidence. Hybrid mode
+(`set adaptive.hybrid on`, requires `set adaptive on`) changes the
+cold start:
+
+- Recent confirmation: start at the remembered learned power.
+- No recent confirmation: start at `adaptive.hybrid_start`
+  (default 12 dBm, clamped to [floor, ceiling]).
+- Channel/flood text with no heard repeat before the echo deadline is
+  resent hotter: +6 dB per miss, fourth transmission always at the
+  ceiling (e.g. 12 -> 18 -> ceiling, or remembered 2 -> 8 -> 14 ->
+  ceiling). The resend is the same packet; nodes that already saw it
+  suppress the duplicate.
+- Direct messages keep app retry; the retry picks up the escalated
+  power after the ACK-timeout loss.
+- Urgent presets, adverts, control traffic, and forwarding always use
+  the ceiling and never resend.
+
+Trade-off: a fringe message pays for failed attempts first (extra
+airtime and latency) in exchange for not spending ceiling power on the
+common good-coverage case. Default off until drive-tested.
+
+## Per-unit settings
+
+```text
+set adaptive on
+set adaptive.floor 2
+set adaptive.margin 12
+set adaptive.hybrid off        (until drive-tested)
+set ui.auto_off_delay 15
+```
+
+Keep RX boosted gain on (about 0.7 mA for about 2 dB sensitivity),
+GPS off, WiFi off on BLE units, and client-repeat/repeat off
+(forwarding disables adaptive TX and adds TX drain). Keep the TX
+ceiling at the configured maximum; adaptive handles step-down, and
+urgent/advert/first-contact traffic needs the ceiling.
+
+## Not done, bench-gated
+
+- Automatic light sleep with BLE modem sleep (phase 2, multi-x
+  potential; needs power-management/tickless-idle configuration the
+  prebuilt Arduino libraries do not enable).
+- RX duty cycling (risks weak-signal losses).
+- Boosted gain off by default, CPU below 80 MHz, manual light sleep
+  on the BLE build, Vext cut on screen-off, PA bypass at low adaptive
+  power. All need bench measurement first.
+
+## Risks
+
+- Slower BLE discovery/reconnect, about a second class.
+- Phones may reject the requested connection parameters and fall back
+  harmlessly.
+- The WiFi-default change could surprise anyone who provisioned WiFi
+  on a BLE build expecting auto-start; `set wifi.enabled 1` restores it.

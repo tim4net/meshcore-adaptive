@@ -60,6 +60,7 @@ power and steps up when confirmation is missing.
 
 - [Design](DESIGN.md)
 - [Adaptive TX algorithm](ADAPTIVE-TX.md)
+- [Battery audit and settings](BATTERY.md)
 - [Canned-message UX](CANNED-MESSAGES.md)
 - [Upstream tracking and licensing](UPSTREAM.md)
 - [Testing plan](TESTING.md)
