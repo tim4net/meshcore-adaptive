@@ -477,7 +477,10 @@ bool MyMesh::filterRecvFloodPacket(mesh::Packet* packet) {
         slot.active = false;
         _adaptive.onConfirmation(packet->getSNR(), _prefs.sf, _ms->getMillis());
         _last_adaptive_confirm_ms = _ms->getMillis();
-        if (slot.is_quick) _quick_echo_state = 2;
+        if (slot.is_quick) {
+          _quick_echo_state = 2;
+          _quick_echo_expiry_ms = futureMillis(30000);
+        }
         return true;  // duplicate of our own packet: do not process
       }
     }
@@ -495,6 +498,63 @@ void MyMesh::syncAdaptivePrefs() {
   _adaptive.setConfig(cfg);
   _adaptive.reset(_prefs.tx_power_dbm, _ms->getMillis());
   setTxPowerCeiling(_prefs.tx_power_dbm);
+}
+
+uint16_t MyMesh::getAdvertFeat1() const {
+  // Adverts flood publicly: coarse battery % only when the user opted
+  // in, and only when the reading is a plausible pack voltage.
+  if (!_prefs.advert_batt_enabled) return 0;
+  return adaptive_extras::encodeAdvertBattery(board.getBattMilliVolts());
+}
+
+bool MyMesh::armSos() {
+  // Private scope only: the remembered quick channel must exist and be
+  // a keyed channel. Hashtag/Public channels are refused outright --
+  // there is no fallback channel and no public SOS spam path.
+  ChannelDetails ch;
+  if (!getChannel(_prefs.quick_channel_idx, ch) ||
+      adaptive_extras::isPublicChannelName(ch.name)) {
+    return false;
+  }
+  _sos.arm(_ms->getMillis(), _prefs.sos_interval_mins, _prefs.sos_max_bursts);
+  return true;
+}
+
+void MyMesh::sendSosBeacon() {
+  ChannelDetails ch;
+  if (!getChannel(_prefs.quick_channel_idx, ch) ||
+      adaptive_extras::isPublicChannelName(ch.name)) {
+    _sos.disarm();  // channel changed under us: stop, never reroute
+    return;
+  }
+  char text[80];
+  int batt = adaptive_extras::batteryCoarsePercent(
+      adaptive_extras::batteryPercentFromMilliVolts(board.getBattMilliVolts()));
+  int n = snprintf(text, sizeof(text), "SOS beacon %d/%d",
+                   (int)_sos.sent() + 1, (int)_sos.maxBursts());
+  if (batt >= 0 && n > 0 && n < (int)sizeof(text)) {
+    n += snprintf(text + n, sizeof(text) - n, " batt ~%d%%", batt);
+  }
+  // Location only under the existing advert-location policy (the user
+  // already shares it in public adverts); the SOS itself stays private.
+  if (_prefs.advert_loc_policy != ADVERT_LOC_NONE &&
+      (sensors.node_lat != 0 || sensors.node_lon != 0) &&
+      n > 0 && n < (int)sizeof(text)) {
+    snprintf(text + n, sizeof(text) - n, " %.5f,%.5f",
+             sensors.node_lat, sensors.node_lon);
+  }
+  // Urgent = ceiling power, no hybrid resend. Force the configured
+  // flood scope even if the app last asked for unscoped sends.
+  bool saved_unscoped = send_unscoped;
+  send_unscoped = false;
+  bool ok = sendGroupMessage(getRTCClock()->getCurrentTime(), ch.channel,
+                             _prefs.node_name, text, strlen(text), true);
+  send_unscoped = saved_unscoped;
+  if (ok) {
+    _sos.markSent(_ms->getMillis());
+  } else {
+    _sos.markFailed(_ms->getMillis());
+  }
 }
 
 void MyMesh::trackFloodEcho(mesh::Packet* pkt, bool is_quick, int8_t power_dbm,
@@ -2281,6 +2341,73 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
+  if (strcmp(command, "get advert.batt") == 0) {
+    sprintf(reply, "> advert.batt %s", _prefs.advert_batt_enabled ? "on" : "off");
+    return true;
+  }
+  if (memcmp(command, "set advert.batt ", 16) == 0) {
+    const char* v = &command[16];
+    if (strcmp(v, "on") == 0 || strcmp(v, "off") == 0) {
+      _prefs.advert_batt_enabled = (strcmp(v, "on") == 0) ? 1 : 0;
+      savePrefs();
+      sprintf(reply, "> advert.batt %s", v);
+    } else {
+      strcpy(reply, "Error: advert.batt must be on or off");
+    }
+    return true;
+  }
+
+  // SOS beacon: config persists, armed state never does. Replies carry
+  // channel index only, never the channel name.
+  if (strcmp(command, "get sos") == 0) {
+    sprintf(reply, "> sos %s sent=%d/%d interval=%dm ch=%d ceiling",
+            _sos.armed() ? "armed" : "off", (int)_sos.sent(),
+            (int)adaptive_extras::SosBeacon::clampBursts(_prefs.sos_max_bursts),
+            (int)adaptive_extras::SosBeacon::clampIntervalMins(_prefs.sos_interval_mins),
+            (int)_prefs.quick_channel_idx);
+    return true;
+  }
+  if (memcmp(command, "set sos.interval ", 17) == 0) {
+    int v = atoi(&command[17]);
+    if (v < adaptive_extras::SosBeacon::kMinIntervalMins ||
+        v > adaptive_extras::SosBeacon::kMaxIntervalMins) {
+      strcpy(reply, "Error: sos.interval out of range (2-60)");
+    } else {
+      _prefs.sos_interval_mins = (uint8_t)v;
+      savePrefs();
+      sprintf(reply, "> sos.interval %d", v);
+    }
+    return true;
+  }
+  if (memcmp(command, "set sos.max ", 12) == 0) {
+    int v = atoi(&command[12]);
+    if (v < adaptive_extras::SosBeacon::kMinBursts ||
+        v > adaptive_extras::SosBeacon::kMaxBursts) {
+      strcpy(reply, "Error: sos.max out of range (1-72)");
+    } else {
+      _prefs.sos_max_bursts = (uint8_t)v;
+      savePrefs();
+      sprintf(reply, "> sos.max %d", v);
+    }
+    return true;
+  }
+  if (strcmp(command, "sos arm") == 0) {
+    if (armSos()) {
+      sprintf(reply, "> sos armed ch=%d interval=%dm max=%d ceiling",
+              (int)_prefs.quick_channel_idx,
+              (int)adaptive_extras::SosBeacon::clampIntervalMins(_prefs.sos_interval_mins),
+              (int)adaptive_extras::SosBeacon::clampBursts(_prefs.sos_max_bursts));
+    } else {
+      strcpy(reply, "Error: sos needs a private quick channel");
+    }
+    return true;
+  }
+  if (strcmp(command, "sos disarm") == 0) {
+    _sos.disarm();
+    sprintf(reply, "> sos off sent=%d", (int)_sos.sent());
+    return true;
+  }
+
   if (_prefs.getGpsPrefs()->handleCommand(command, sensors, reply)) {
     if (_prefs.getGpsPrefs()->isDirty()) { savePrefs(); }
     return true;
@@ -2801,9 +2928,24 @@ void MyMesh::loop() {
       // is heard or the ceiling attempt also misses. Quick state stays
       // "waiting" across resends; only a final miss reports no repeat.
       if (!resendHybridEcho(slot)) {
-        if (slot.is_quick && _quick_echo_state == 1) _quick_echo_state = 3;
+        if (slot.is_quick && _quick_echo_state == 1) {
+          _quick_echo_state = 3;
+          _quick_echo_expiry_ms = futureMillis(30000);
+        }
       }
     }
+  }
+
+  // Heard/no-repeat is feedback for the last canned send, not a
+  // permanent status: clear it so the Quick page stops claiming it.
+  if ((_quick_echo_state == 2 || _quick_echo_state == 3) &&
+      _quick_echo_expiry_ms && millisHasNowPassed(_quick_echo_expiry_ms)) {
+    _quick_echo_state = 0;
+    _quick_echo_expiry_ms = 0;
+  }
+
+  if (_sos.due(_ms->getMillis())) {
+    sendSosBeacon();
   }
 
   if (_cli_rescue) {

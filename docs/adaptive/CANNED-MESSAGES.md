@@ -48,18 +48,29 @@ After sending:
 
 ## Presets
 
-Version 1 presets are compile-time or preference-backed generic strings.
-Example defaults only:
+Implemented presets (compile-time, generic; `AdaptiveExtras.h`), in
+one-button cycling order — everyday replies first, urgent last so
+reaching it is a deliberate walk past the harmless ones:
 
 ```text
 Yes
 No
 On my way
 Where are you?
+And then
+Indeed
+Aww yeah
 Need help
 ```
 
 `Need help` is marked urgent and always transmits at ceiling power.
+The Quick page shows the position (`3/8 > On my way`), the confirmation
+screen warns `PUBLIC channel` for hashtag/Public audiences and
+`ceiling TX` for the urgent preset, and heard/no-repeat feedback clears
+after 30 seconds instead of lingering as a permanent status. The last
+used preset is remembered across reboot — except the urgent one, which
+is never restored: a radio must not wake up one hold away from
+`Need help`.
 
 Configuration requirements:
 

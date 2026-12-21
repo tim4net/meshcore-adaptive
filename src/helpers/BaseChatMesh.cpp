@@ -24,6 +24,7 @@ mesh::Packet* BaseChatMesh::createSelfAdvert(const char* name) {
   uint8_t app_data_len;
   {
     AdvertDataBuilder builder(ADV_TYPE_CHAT, name);
+    builder.setFeat1(getAdvertFeat1());
     app_data_len = builder.encodeTo(app_data);
   }
 
@@ -35,6 +36,7 @@ mesh::Packet* BaseChatMesh::createSelfAdvert(const char* name, double lat, doubl
   uint8_t app_data_len;
   {
     AdvertDataBuilder builder(ADV_TYPE_CHAT, name, lat, lon);
+    builder.setFeat1(getAdvertFeat1());
     app_data_len = builder.encodeTo(app_data);
   }
 

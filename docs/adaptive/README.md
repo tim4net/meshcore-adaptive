@@ -62,6 +62,7 @@ power and steps up when confirmation is missing.
 - [Adaptive TX algorithm](ADAPTIVE-TX.md)
 - [Battery audit and settings](BATTERY.md)
 - [Canned-message UX](CANNED-MESSAGES.md)
+- [SOS beacon and advert battery telemetry](SOS-BEACON.md)
 - [Upstream tracking and licensing](UPSTREAM.md)
 - [Testing plan](TESTING.md)
 

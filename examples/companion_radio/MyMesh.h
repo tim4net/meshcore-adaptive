@@ -68,6 +68,7 @@
 
 #include <helpers/BaseChatMesh.h>
 #include <helpers/AdaptiveTxController.h>
+#include <helpers/AdaptiveExtras.h>
 #include <helpers/TransportKeyStore.h>
 #include <helpers/MeshEventListener.h>
 
@@ -124,6 +125,10 @@ protected:
   int8_t selectTxPowerForPacket(mesh::Packet* packet) override;
   void onAckRecv(mesh::Packet* packet, uint32_t ack_crc) override;
   int getQuickEchoState() const override { return _quick_echo_state; }
+  int getSosState() const override { return _sos.armed() ? 1 : 0; }
+  int getSosSent() const override { return _sos.sent(); }
+  void disarmSos() override { _sos.disarm(); }
+  uint16_t getAdvertFeat1() const override;
   int8_t getAdaptiveTxDbm() const override {
     return _prefs.adaptive_tx_enabled ? _adaptive.current() : _prefs.tx_power_dbm;
   }
@@ -265,6 +270,12 @@ private:
   PendingEcho _pending_echo[4];
   int _pending_echo_next = 0;
   int _quick_echo_state = 0;  // 0 none 1 waiting 2 heard 3 no repeat
+  unsigned long _quick_echo_expiry_ms = 0;  // heard/no-repeat display expiry
+  // Lost-radio SOS beacon: armed state is volatile by design (never
+  // persisted, so a reboot or battery swap cannot restart a beacon).
+  adaptive_extras::SosBeacon _sos;
+  bool armSos();        // validates private quick channel; false = refused
+  void sendSosBeacon();
   unsigned long _last_adaptive_send_ms = 0;
   unsigned long _last_adaptive_confirm_ms = 0;
   uint32_t _last_ack_crc_seen = 0;

@@ -129,6 +129,10 @@ protected:
   virtual void sendFloodScoped(const ContactInfo& recipient, mesh::Packet* pkt, uint32_t delay_millis=0);
   virtual void sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pkt, uint32_t delay_millis=0);
 
+  // meshcore-adaptive: FEAT1 value for self adverts (tagged coarse
+  // battery % when the user opted in); 0 omits the slot entirely.
+  virtual uint16_t getAdvertFeat1() const { return 0; }
+
   // storage concepts, for sub-classes to override/implement
   virtual int  getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]) { return 0; }  // not implemented
   virtual bool putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], int len) { return false; }
@@ -163,6 +167,10 @@ public:
   // 2 heard repeat, 3 no repeat heard.
   virtual int getQuickEchoState() const { return 0; }
   virtual int8_t getAdaptiveTxDbm() const { return mesh::Packet::TX_POWER_UNSET; }
+  // meshcore-adaptive SOS beacon: 0 off, 1 armed; sent count for display.
+  virtual int getSosState() const { return 0; }
+  virtual int getSosSent() const { return 0; }
+  virtual void disarmSos() { }
   bool sendGroupData(mesh::GroupChannel& channel, uint8_t* path, uint8_t path_len, uint16_t data_type, const uint8_t* data, int data_len);
   int  sendLogin(const ContactInfo& recipient, const char* password, uint32_t& est_timeout);
   int  sendAnonReq(const ContactInfo& recipient, const uint8_t* data, uint8_t len, uint32_t& tag, uint32_t& est_timeout);

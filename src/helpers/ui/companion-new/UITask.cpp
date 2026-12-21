@@ -1,5 +1,6 @@
 #include "UITask.h"
 #include <helpers/TxtDataHelpers.h>
+#include <helpers/AdaptiveExtras.h>
 #include "target.h"
 #include <time.h>
 #include <RTClib.h>
@@ -158,8 +159,7 @@ class HomeScreen : public UIScreen {
   bool _quick_send_highlighted = false;  // confirm defaults to CANCEL
   unsigned long _quick_deadline = 0;
   static const char* quickPreset(int i) {
-    static const char* presets[5] = {"Yes", "No", "On my way", "Where are you?", "Need help"};
-    return presets[i % 5];
+    return adaptive_extras::quickPreset(i);
   }
   bool quickChannel(ChannelDetails& dest) {
     return _task->getMesh()->getChannel(_node_prefs->quick_channel_idx, dest) && dest.name[0] != 0;
@@ -289,6 +289,8 @@ public:
   {
     memset(recent, 0, sizeof(recent));
     recent_next_idx = 0;
+    // Restore the remembered preset, but never the urgent one.
+    _quick_preset = adaptive_extras::quickPresetRestored(_node_prefs->quick_preset_idx);
   }
 
   void addToRecents(ContactInfo &contact) {
@@ -486,6 +488,16 @@ public:
         display.drawTextEllipsized(0, 29, display.width(), filtered);
         display.setColor(UIColor::secondary_txt);
         display.drawTextEllipsized(0, 38, display.width(), quickPreset(_quick_preset));
+        // Make the two consequential facts impossible to miss before SEND:
+        // a public/hashtag audience, and ceiling-power urgent traffic.
+        bool pub = adaptive_extras::isPublicChannelName(ch.name);
+        bool urgent = adaptive_extras::quickPresetIsUrgent(_quick_preset);
+        if (pub || urgent) {
+          display.setColor(UIColor::warning_txt);
+          display.drawTextCentered(display.width() / 2, 46,
+                                   pub && urgent ? "PUBLIC + ceiling TX" :
+                                   pub ? "PUBLIC channel" : "ceiling TX");
+        }
         display.setColor(UIColor::primary_txt);
         display.drawTextCentered(display.width() / 2, 53,
                                  _quick_send_highlighted ? "[ SEND ]  cancel" : "[ CANCEL ]  send");
@@ -494,14 +506,20 @@ public:
         display.translateUTF8ToBlocks(filtered, ch.name, sizeof(filtered));
         display.drawTextEllipsized(0, 29, display.width(), filtered);
         display.setColor(UIColor::primary_txt);
-        snprintf(tmp, sizeof(tmp), "> %s", quickPreset(_quick_preset));
+        snprintf(tmp, sizeof(tmp), "%d/%d > %s", _quick_preset + 1,
+                 adaptive_extras::kQuickPresetCount, quickPreset(_quick_preset));
         display.drawTextEllipsized(0, 38, display.width(), tmp);
         display.setColor(UIColor::secondary_txt);
         if (_quick_state == 0) {
-          int echo = _task->getMesh()->getQuickEchoState();
-          const char* status = echo == 1 ? "waiting repeat" : echo == 2 ? "Heard repeat" :
-                               echo == 3 ? "No repeat heard" : "hold: compose";
-          snprintf(tmp, sizeof(tmp), "%s  TX %ddBm", status, (int)_task->getMesh()->getAdaptiveTxDbm());
+          if (_task->getMesh()->getSosState() == 1) {
+            snprintf(tmp, sizeof(tmp), "SOS armed x%d  triple: off",
+                     _task->getMesh()->getSosSent());
+          } else {
+            int echo = _task->getMesh()->getQuickEchoState();
+            const char* status = echo == 1 ? "waiting repeat" : echo == 2 ? "Heard repeat" :
+                                 echo == 3 ? "No repeat heard" : "hold: compose";
+            snprintf(tmp, sizeof(tmp), "%s  TX %ddBm", status, (int)_task->getMesh()->getAdaptiveTxDbm());
+          }
         } else {
           snprintf(tmp, sizeof(tmp), "click preset, hold ok");
         }
@@ -764,17 +782,26 @@ public:
   bool handleInput(char c) override {
     if (_page == HomePage::QUICK && _quick_state != 0) {
       _quick_deadline = millis() + 10000;
-      if (c == KEY_SELECT) {  // triple-click: change channel
-        cycleQuickChannel();
+      if (c == KEY_SELECT) {  // triple-click: disarm SOS, else change channel
+        if (_task->getMesh()->getSosState() == 1) {
+          _task->getMesh()->disarmSos();
+          _task->showAlert("SOS off", 1000);
+        } else {
+          cycleQuickChannel();
+        }
         return true;
       }
       if (_quick_state == 1) {  // compose
         if (c == KEY_NEXT || c == KEY_RIGHT) {
-          _quick_preset = (_quick_preset + 1) % 5;
+          _quick_preset = adaptive_extras::quickPresetNext(_quick_preset);
+          _node_prefs->quick_preset_idx = _quick_preset;
+          _task->getMesh()->savePrefs();
           return true;
         }
         if (c == KEY_LEFT || c == KEY_PREV) {
-          _quick_preset = (_quick_preset + 4) % 5;
+          _quick_preset = adaptive_extras::quickPresetPrev(_quick_preset);
+          _node_prefs->quick_preset_idx = _quick_preset;
+          _task->getMesh()->savePrefs();
           return true;
         }
         if (c == KEY_ENTER) {
@@ -792,7 +819,7 @@ public:
           if (_quick_send_highlighted) {
             ChannelDetails ch;
             if (quickChannel(ch)) {
-              bool urgent = (_quick_preset == 4);  // Need help: ceiling
+              bool urgent = adaptive_extras::quickPresetIsUrgent(_quick_preset);  // ceiling
               bool ok = _task->getMesh()->sendGroupMessage(
                   _rtc->getCurrentTime(), ch.channel, _node_prefs->node_name,
                   quickPreset(_quick_preset), strlen(quickPreset(_quick_preset)), urgent);
@@ -814,7 +841,12 @@ public:
       return true;
     }
     if (c == KEY_SELECT && _page == HomePage::QUICK) {
-      cycleQuickChannel();
+      if (_task->getMesh()->getSosState() == 1) {
+        _task->getMesh()->disarmSos();
+        _task->showAlert("SOS off", 1000);
+      } else {
+        cycleQuickChannel();
+      }
       return true;
     }
     if (c == KEY_LEFT || c == KEY_PREV) {

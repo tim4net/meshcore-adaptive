@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <Mesh.h>
+#include <helpers/AdaptiveExtras.h>
 
 #define ADV_TYPE_NONE         0
 #define ADV_TYPE_CHAT         1
@@ -12,7 +13,7 @@
 //FUTURE: 5..15
 
 #define ADV_LATLON_MASK       0x10
-#define ADV_FEAT1_MASK        0x20   // FUTURE
+#define ADV_FEAT1_MASK        0x20   // meshcore-adaptive: tagged coarse battery % (opt-in)
 #define ADV_FEAT2_MASK        0x40   // FUTURE
 #define ADV_NAME_MASK         0x80
 
@@ -56,6 +57,13 @@ public:
   uint8_t getType() const { return _flags & 0x0F; }
   uint16_t getFeat1() const { return _extra1; }
   uint16_t getFeat2() const { return _extra2; }
+
+  // Coarse battery percent (nearest 10) when the advert carries the
+  // meshcore-adaptive FEAT1 tag; -1 when absent or not ours.
+  int getBatteryPercent() const {
+    return adaptive_extras::decodeAdvertBattery(_extra1);
+  }
+  bool hasBatteryPercent() const { return getBatteryPercent() >= 0; }
 
   bool hasName() const { return _name[0] != 0; }
   const char* getName() const { return _name; }

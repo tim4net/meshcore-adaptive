@@ -1,0 +1,172 @@
+#pragma once
+
+// meshcore-adaptive extras: canned presets, coarse battery telemetry for
+// adverts, and the lost-radio SOS beacon schedule. Pure logic only (no
+// Arduino, no radio, no storage) so it is unit-testable on native and
+// shared by the UI, the companion mesh, and the advert parser.
+//
+// Safety invariants encoded here:
+//  - the urgent preset is last and is never restored as the boot preset;
+//  - battery is reported coarse (nearest 10%) or not at all;
+//  - a hashtag/public channel is never a valid SOS target;
+//  - the SOS beacon is bounded (interval floor + burst cap) and its
+//    armed state is volatile: callers must not persist it.
+
+#include <cstdint>
+#include <cstring>
+
+namespace adaptive_extras {
+
+// ---- Canned presets -------------------------------------------------------
+// Order is one-button cycling order: everyday replies first, urgent last
+// so reaching it is always a deliberate walk past the harmless ones.
+inline constexpr const char* kQuickPresets[] = {
+    "Yes", "No", "On my way", "Where are you?",
+    "And then", "Indeed", "Aww yeah", "Need help",
+};
+inline constexpr int kQuickPresetCount =
+    (int)(sizeof(kQuickPresets) / sizeof(kQuickPresets[0]));
+inline constexpr int kQuickUrgentPreset = kQuickPresetCount - 1;
+
+inline const char* quickPreset(int i) {
+  int idx = ((i % kQuickPresetCount) + kQuickPresetCount) % kQuickPresetCount;
+  return kQuickPresets[idx];
+}
+inline bool quickPresetIsUrgent(int i) { return i == kQuickUrgentPreset; }
+inline int quickPresetNext(int i) { return (i + 1) % kQuickPresetCount; }
+inline int quickPresetPrev(int i) {
+  return (i + kQuickPresetCount - 1) % kQuickPresetCount;
+}
+// A remembered preset is restored after reboot, except the urgent one:
+// a radio that wakes up one hold away from "Need help" is a pocket-send
+// waiting to happen. Out-of-range values also fall back to the first.
+inline int quickPresetRestored(int saved) {
+  if (saved < 0 || saved >= kQuickPresetCount || quickPresetIsUrgent(saved)) {
+    return 0;
+  }
+  return saved;
+}
+
+// ---- Battery telemetry in adverts ----------------------------------------
+// Adverts are public flood traffic, so this is opt-in (caller-side pref,
+// default off) and coarse: nearest 10%, never millivolts. Encoded in the
+// advert FEAT1 slot, which stock parsers skip, with a versioned tag so a
+// future upstream FEAT1 assignment is recognisable instead of silently
+// misread: 0xB1 in the high byte, coarse percent (0..100 step 10) low.
+inline constexpr uint16_t kAdvertBatteryTag = 0xB100;
+
+// Percent from millivolts on the same 3000..4200 curve the UI battery
+// icon uses. Returns -1 when the reading cannot be a 1S Li-ion pack
+// (no battery / USB-only / ADC fault): unknown must encode as absent,
+// never as a fabricated 0% or 100%.
+inline int batteryPercentFromMilliVolts(uint16_t mv) {
+  if (mv < 2500 || mv > 4500) return -1;
+  int pct = ((int)mv - 3000) * 100 / 1200;
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  return pct;
+}
+inline int batteryCoarsePercent(int pct) {
+  if (pct < 0) return -1;
+  if (pct > 100) pct = 100;
+  return ((pct + 5) / 10) * 10;
+}
+// FEAT1 value to advertise, or 0 (= omit the slot) when unknown.
+inline uint16_t encodeAdvertBattery(uint16_t mv) {
+  int coarse = batteryCoarsePercent(batteryPercentFromMilliVolts(mv));
+  if (coarse < 0) return 0;
+  return (uint16_t)(kAdvertBatteryTag | (uint16_t)coarse);
+}
+// Coarse percent from a FEAT1 value, or -1 when absent/not ours/invalid.
+inline int decodeAdvertBattery(uint16_t feat1) {
+  if ((feat1 & 0xFF00) != kAdvertBatteryTag) return -1;
+  int pct = feat1 & 0x00FF;
+  if (pct > 100 || pct % 10 != 0) return -1;
+  return pct;
+}
+
+// ---- Private-channel guard -------------------------------------------------
+// Hashtag channels (#name) derive their key from the name: anyone who
+// knows the name can read and post, so they are public by construction,
+// as is the well-known "Public" channel. Empty means unconfigured.
+// Everything else is a keyed private channel as far as the device can
+// tell; the user still confirms the channel name on screen / at arm time.
+inline bool isPublicChannelName(const char* name) {
+  if (name == nullptr || name[0] == 0) return true;
+  if (name[0] == '#') return true;
+  const char* pub = "public";
+  for (int i = 0; i < 6; i++) {
+    char c = name[i];
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (c != pub[i]) return false;
+  }
+  return name[6] == 0;
+}
+
+// ---- Lost-radio SOS beacon --------------------------------------------------
+// Manually armed, volatile, bounded. The caller sends each burst as an
+// urgent (ceiling-power) message on the remembered private channel only,
+// under the configured flood scope; this class only owns the schedule.
+class SosBeacon {
+public:
+  static constexpr uint16_t kMinIntervalMins = 2;   // airtime floor
+  static constexpr uint16_t kMaxIntervalMins = 60;
+  static constexpr uint16_t kDefaultIntervalMins = 5;
+  static constexpr uint16_t kMinBursts = 1;
+  static constexpr uint16_t kMaxBursts = 72;
+  static constexpr uint16_t kDefaultBursts = 36;    // ~3 h at 5 min
+
+  static uint16_t clampIntervalMins(int mins) {
+    if (mins < (int)kMinIntervalMins) return kMinIntervalMins;
+    if (mins > (int)kMaxIntervalMins) return kMaxIntervalMins;
+    return (uint16_t)mins;
+  }
+  static uint16_t clampBursts(int bursts) {
+    if (bursts < (int)kMinBursts) return kMinBursts;
+    if (bursts > (int)kMaxBursts) return kMaxBursts;
+    return (uint16_t)bursts;
+  }
+
+  // First burst is due immediately: arming is the proof-of-life send.
+  void arm(uint32_t now_ms, int interval_mins, int max_bursts) {
+    _interval_ms = (uint32_t)clampIntervalMins(interval_mins) * 60000u;
+    _max_bursts = clampBursts(max_bursts);
+    _sent = 0;
+    _next_due_ms = now_ms;
+    _armed = true;
+  }
+  void disarm() { _armed = false; }
+  bool armed() const { return _armed; }
+  uint16_t sent() const { return _sent; }
+  uint16_t maxBursts() const { return _max_bursts; }
+
+  bool due(uint32_t now_ms) const {
+    return _armed && (int32_t)(now_ms - _next_due_ms) >= 0;
+  }
+  // Record a transmitted burst; auto-disarms at the cap so a forgotten
+  // beacon cannot drain the pack or spam the channel forever. The sent
+  // count stays readable after auto-disarm for status display.
+  void markSent(uint32_t now_ms) {
+    if (!_armed) return;
+    _sent++;
+    if (_sent >= _max_bursts) {
+      _armed = false;
+    } else {
+      _next_due_ms = now_ms + _interval_ms;
+    }
+  }
+  // A burst that could not even queue retries in a minute and does not
+  // consume the burst budget.
+  void markFailed(uint32_t now_ms) {
+    if (_armed) _next_due_ms = now_ms + 60000u;
+  }
+
+private:
+  bool _armed = false;
+  uint32_t _interval_ms = (uint32_t)kDefaultIntervalMins * 60000u;
+  uint32_t _next_due_ms = 0;
+  uint16_t _sent = 0;
+  uint16_t _max_bursts = kDefaultBursts;
+};
+
+}  // namespace adaptive_extras

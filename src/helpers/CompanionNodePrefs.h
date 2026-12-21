@@ -61,6 +61,10 @@ public:
   uint8_t adaptive_tx_hybrid_enabled = 0;  // start-low/escalate, default off
   int8_t adaptive_tx_hybrid_start_dbm = 12;
   uint8_t quick_channel_idx = 0;  // remembered canned-message channel
+  uint8_t quick_preset_idx = 0;   // remembered canned preset (urgent never restored)
+  uint8_t advert_batt_enabled = 0;  // coarse battery % in adverts, opt-in (public flood)
+  uint8_t sos_interval_mins = 5;  // SOS beacon cadence config; armed state is volatile
+  uint8_t sos_max_bursts = 36;    // SOS beacon burst cap, then auto-disarm
   uint32_t muted_channel_mask_lo = 0;  // slots 0-31: no device notify / app push tickle
   uint32_t muted_channel_mask_hi = 0;  // slots 32-63
   float adc_multiplier = 0;   // battery ADC multiplier, 0 = board default
@@ -255,6 +259,10 @@ private:
       def("ad_tx_hybrid", _parent->adaptive_tx_hybrid_enabled);
       def("ad_tx_hybrid_start", _parent->adaptive_tx_hybrid_start_dbm);
       def("quick_ch", _parent->quick_channel_idx);
+      def("quick_preset", _parent->quick_preset_idx);
+      def("adv_batt", _parent->advert_batt_enabled);
+      def("sos_int", _parent->sos_interval_mins);
+      def("sos_max", _parent->sos_max_bursts);
       def("mute_ch_lo", _parent->muted_channel_mask_lo);
       def("mute_ch_hi", _parent->muted_channel_mask_hi);
       def("adc_mult", _parent->adc_multiplier);
