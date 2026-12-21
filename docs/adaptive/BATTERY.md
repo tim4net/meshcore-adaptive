@@ -96,3 +96,16 @@ urgent/advert/first-contact traffic needs the ceiling.
   harmlessly.
 - The WiFi-default change could surprise anyone who provisioned WiFi
   on a BLE build expecting auto-start; `set wifi.enabled 1` restores it.
+
+## Muted channels (notify off)
+
+Public channels can be busy. Mute a channel slot on the device:
+
+- `set notify.channel <idx> off` — messages still queue for later sync,
+  but the device does not wake/preview/buzz and does not send the app
+  push tickle, so neither device nor phone notifies.
+- `set notify.channel <idx> on` — restore notifications.
+- `get notify.channels` — show muted-slot bitmasks (slots 0-31, 32-63).
+
+Phone-app per-channel mute is separate and per-handset; set it in the
+app as well if the channel should never alert there.

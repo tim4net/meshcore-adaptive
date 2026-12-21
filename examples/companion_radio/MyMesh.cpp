@@ -676,12 +676,15 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   i += tlen;
   addToOfflineQueue(out_frame, i);
 
-  if (_serial->isConnected()) {
+  // Muted channels stay queued for later sync, but do not wake/notify
+  // the device or tickle the connected app into notifying.
+  bool muted = _prefs.isChannelMuted(channel_idx);
+  if (!muted && _serial->isConnected()) {
     uint8_t frame[1];
     frame[0] = PUSH_CODE_MSG_WAITING; // send push 'tickle'
     _serial->writeFrame(frame, 1);
   }
-  if (_listener) {
+  if (!muted && _listener) {
     // Get the channel name from the channel index
     ChannelDetails channel_details;
     if (!getChannel(channel_idx, channel_details)) {
@@ -2255,6 +2258,26 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     _prefs.adaptive_tx_hybrid_start_dbm = (int8_t)v;
     savePrefs(); syncAdaptivePrefs();
     sprintf(reply, "> adaptive.hybrid_start %d", v);
+    return true;
+  }
+
+  if (strcmp(command, "get notify.channels") == 0) {
+    sprintf(reply, "> muted_mask_lo=%lu muted_mask_hi=%lu",
+            (unsigned long)_prefs.muted_channel_mask_lo,
+            (unsigned long)_prefs.muted_channel_mask_hi);
+    return true;
+  }
+  if (memcmp(command, "set notify.channel ", 19) == 0) {
+    int idx = atoi(&command[19]);
+    const char* sp = strchr(&command[19], ' ');
+    const char* v = sp ? sp + 1 : "";
+    if (idx < 0 || idx >= 64 || (strcmp(v, "on") != 0 && strcmp(v, "off") != 0)) {
+      strcpy(reply, "Error: usage set notify.channel <0-63> on|off");
+    } else {
+      _prefs.setChannelMuted(idx, strcmp(v, "off") == 0);
+      savePrefs();
+      sprintf(reply, "> notify.channel %d %s", idx, v);
+    }
     return true;
   }
 

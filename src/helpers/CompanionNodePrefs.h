@@ -61,6 +61,8 @@ public:
   uint8_t adaptive_tx_hybrid_enabled = 0;  // start-low/escalate, default off
   int8_t adaptive_tx_hybrid_start_dbm = 12;
   uint8_t quick_channel_idx = 0;  // remembered canned-message channel
+  uint32_t muted_channel_mask_lo = 0;  // slots 0-31: no device notify / app push tickle
+  uint32_t muted_channel_mask_hi = 0;  // slots 32-63
   float adc_multiplier = 0;   // battery ADC multiplier, 0 = board default
 #ifdef ENABLE_WIFI_INTERFACE
   #ifndef WIFI_SSID
@@ -253,6 +255,8 @@ private:
       def("ad_tx_hybrid", _parent->adaptive_tx_hybrid_enabled);
       def("ad_tx_hybrid_start", _parent->adaptive_tx_hybrid_start_dbm);
       def("quick_ch", _parent->quick_channel_idx);
+      def("mute_ch_lo", _parent->muted_channel_mask_lo);
+      def("mute_ch_hi", _parent->muted_channel_mask_hi);
       def("adc_mult", _parent->adc_multiplier);
     }
   public:
@@ -332,6 +336,17 @@ public:
     memset(default_scope_key, 0, sizeof(default_scope_key));
   }
   // new accessor methods
+  bool isChannelMuted(int idx) const {
+    if (idx < 0 || idx >= 64) return false;
+    return idx < 32 ? (muted_channel_mask_lo & (1u << idx)) != 0
+                    : (muted_channel_mask_hi & (1u << (idx - 32))) != 0;
+  }
+  void setChannelMuted(int idx, bool muted) {
+    if (idx < 0 || idx >= 64) return;
+    uint32_t& mask = idx < 32 ? muted_channel_mask_lo : muted_channel_mask_hi;
+    uint32_t bit = 1u << (idx & 31);
+    if (muted) mask |= bit; else mask &= ~bit;
+  }
   bool isRepeatEn() const { return repeat.disable_fwd == 0; }
   void setRepeatEn(bool en) { repeat.disable_fwd = en ? 0 : 1; }
 
