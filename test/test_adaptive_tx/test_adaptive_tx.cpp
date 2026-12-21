@@ -147,6 +147,32 @@ TEST(AdaptiveTx, HybridProbeDownAfterThreeSuccesses) {
   EXPECT_EQ(c.consecutiveSuccesses(), 2);
 }
 
+TEST(AdaptiveTx, HybridProbeMissRecoversSymmetricThenCoarse) {
+  auto c = makeHybrid();
+  // Three successes probe 22 -> 20; three more probe 20 -> 18.
+  for (int i = 0; i < 6; i++) c.onConfirmation(11.5f, 9, 1000 + i * 1000);
+  EXPECT_EQ(c.current(), 18);
+  // Miss at the probed level: symmetric +2 back to known-good 20,
+  // and the flood resend power is that same known-good level.
+  c.onLoss(10000);
+  EXPECT_EQ(c.current(), 20);
+  EXPECT_EQ(c.escalationPower(18, 1), 20);
+  // Second consecutive miss: coarse ladder from known-good.
+  c.onLoss(11000);
+  EXPECT_EQ(c.current(), 22);  // +6 clamped at ceiling
+  EXPECT_EQ(c.escalationPower(20, 2), 22);
+  // A miss at a level that was working (no fresh probe) is coarse.
+  auto d = makeHybrid();
+  d.onConfirmation(11.5f, 9, 1000);
+  EXPECT_EQ(d.current(), 22);
+  d.onLoss(2000);
+  EXPECT_EQ(d.current(), 22);
+  auto e = makeHybrid(22, 12);
+  EXPECT_EQ(e.selectPower(0), 12);
+  e.onLoss(1000);
+  EXPECT_EQ(e.current(), 18);  // cold-start miss: +6 coarse
+}
+
 TEST(AdaptiveTx, HybridRememberedPowerThenStaleMid) {
   auto c = makeHybrid();
   c.onConfirmation(11.5f, 9, 1000);

@@ -116,7 +116,10 @@ for not spending ceiling power on the common good-coverage case:
   for the next send and the success count restarts. In hybrid mode
   this replaces the per-confirmation margin step-down so the two
   rules do not stack; a weak-margin confirmation still steps power
-  back up and restarts the count.
+  back up and restarts the count. A miss at the freshly probed level
+  recovers symmetrically: +2 dB back to the remembered known-good
+  level. A miss at a level that was working, or a second consecutive
+  miss, uses the coarse ladder below.
 - Channel/flood text with no heard repeat before the echo deadline is
   resent as the same packet on a coarse-to-fine ladder: +6, +6, +3,
   +3 dB, then the ceiling on the sixth transmission (for example

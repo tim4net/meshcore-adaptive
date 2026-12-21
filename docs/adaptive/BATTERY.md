@@ -47,6 +47,8 @@ cold start:
   (default 12 dBm, clamped to [floor, ceiling]).
 - After three consecutive confirmations with no intervening loss,
   current power probes down 2 dB and the success count restarts.
+  A miss at the probed level recovers symmetrically (+2 dB to the
+  remembered known-good level); any other miss escalates coarse.
 - Channel/flood text with no heard repeat before the echo deadline is
   resent hotter on a coarse-to-fine ladder: +6, +6, +3, +3 dB, then
   the ceiling on the sixth transmission (e.g. 12 -> 18 -> ceiling,

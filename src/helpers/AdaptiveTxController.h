@@ -37,6 +37,8 @@ public:
     _has_ewma = false;
     _consecutive_losses = 0;
     _consecutive_successes = 0;
+    _probe_pending = false;
+    _probe_recovery_pending = false;
     _last_confirmation_ms = 0;
     _has_confirmation = false;
     (void)now_ms;
@@ -61,6 +63,9 @@ public:
     if (!_cfg.enabled || urgent || forwarding) {
       return _ceiling_dbm;
     }
+    // A newly originated packet supersedes any unconsumed probe-miss
+    // resend recovery; current already holds the known-good power.
+    _probe_recovery_pending = false;
     if (!_has_confirmation) {
       if (!_cfg.hybrid_enabled) return _ceiling_dbm;
       // Hybrid cold start: remembered power is gone (or never existed),
@@ -74,6 +79,8 @@ public:
       _has_ewma = false;
       _consecutive_losses = 0;
       _consecutive_successes = 0;
+      _probe_pending = false;
+      _probe_recovery_pending = false;
       if (_cfg.hybrid_enabled) {
         _current_dbm = hybridStart();
         return _current_dbm;
@@ -113,6 +120,9 @@ public:
     float excess = _ewma_margin_db - (float)_cfg.target_margin_db;
     int16_t adjust = 0;
     if (_cfg.hybrid_enabled) {
+      // A confirmation after a probe-down means the probed level works.
+      _probe_pending = false;
+      _probe_recovery_pending = false;
       // Hybrid probe-down: earn each 2 dB reduction with three consecutive
       // confirmations. This replaces the per-confirmation margin step-down
       // in hybrid mode so the two rules do not stack. A weak-margin success
@@ -123,6 +133,14 @@ public:
       } else if (_consecutive_successes >= 3) {
         adjust = -2;
         _consecutive_successes = 0;
+        // Remember the last known-good level so a miss at the probed
+        // level recovers symmetrically (+2) instead of coarse-escalating.
+        int8_t lo = _cfg.floor_dbm;
+        if (lo > _ceiling_dbm) lo = _ceiling_dbm;
+        if (_current_dbm > lo) {
+          _probe_known_good_dbm = _current_dbm;
+          _probe_pending = true;
+        }
       }
     } else if (excess > 2.0f) {
       adjust = -2;  // strong margin: step down at most 2 dB per confirmation
@@ -139,8 +157,16 @@ public:
   // transmission. A remembered floor start therefore walks
   // 2 -> 8 -> 14 -> 17 -> 20 -> ceiling, while a mid start reaches the
   // ceiling sooner (12 -> 18 -> ceiling at a 22 dBm ceiling).
-  int8_t escalationPower(int8_t power_dbm, uint8_t attempt) const {
+  // Exception: a miss at a freshly probed-down level recovers
+  // symmetrically to the remembered known-good level (+2 dB); the
+  // coarse ladder applies to every other miss.
+  int8_t escalationPower(int8_t power_dbm, uint8_t attempt) {
     if (!_cfg.enabled || !_cfg.hybrid_enabled) return _ceiling_dbm;
+    if (_probe_recovery_pending && attempt == 1 &&
+        (int16_t)power_dbm + 2 == (int16_t)_probe_recovery_dbm) {
+      _probe_recovery_pending = false;
+      return _probe_recovery_dbm;
+    }
     if (attempt >= 5) return _ceiling_dbm;
     int16_t step = (attempt <= 2) ? 6 : 3;
     int16_t next = (int16_t)power_dbm + step;
@@ -159,9 +185,19 @@ public:
     _consecutive_successes = 0;
     if (!_cfg.enabled) return;
     if (_cfg.hybrid_enabled) {
-      // Coarse-to-fine escalation: the resend (flood) or the app retry
-      // (direct) follows the +6/+6/+3/+3/ceiling ladder.
-      _current_dbm = escalationPower(_current_dbm, _consecutive_losses);
+      if (_probe_pending && _consecutive_losses == 1) {
+        // Miss at the probed level: symmetric +2 back to known-good.
+        // A second consecutive miss falls through to coarse escalation.
+        _probe_pending = false;
+        _probe_recovery_dbm = _probe_known_good_dbm;
+        _probe_recovery_pending = true;
+        _current_dbm = _probe_known_good_dbm;
+      } else {
+        // Coarse-to-fine escalation: the resend (flood) or the app retry
+        // (direct) follows the +6/+6/+3/+3/ceiling ladder.
+        _probe_pending = false;
+        _current_dbm = escalationPower(_current_dbm, _consecutive_losses);
+      }
     } else if (_consecutive_losses >= 2) {
       _current_dbm = _ceiling_dbm;
     } else {
@@ -195,5 +231,9 @@ private:
   bool _has_confirmation = false;
   uint8_t _consecutive_losses = 0;
   uint8_t _consecutive_successes = 0;
+  bool _probe_pending = false;
+  int8_t _probe_known_good_dbm = 0;
+  bool _probe_recovery_pending = false;
+  int8_t _probe_recovery_dbm = 0;
   uint32_t _last_confirmation_ms = 0;
 };
