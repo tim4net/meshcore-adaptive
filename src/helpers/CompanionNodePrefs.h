@@ -257,7 +257,7 @@ private:
       def("ad_tx_floor", _parent->adaptive_tx_floor_dbm);
       def("ad_tx_margin", _parent->adaptive_tx_target_margin_db);
       def("ad_tx_hybrid", _parent->adaptive_tx_hybrid_enabled);
-      def("ad_tx_hybrid_start", _parent->adaptive_tx_hybrid_start_dbm);
+      def("ad_hyb_start", _parent->adaptive_tx_hybrid_start_dbm);
       def("quick_ch", _parent->quick_channel_idx);
       def("quick_preset", _parent->quick_preset_idx);
       def("adv_batt", _parent->advert_batt_enabled);
