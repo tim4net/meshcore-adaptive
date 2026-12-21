@@ -36,6 +36,7 @@ public:
     _ewma_margin_db = 0;
     _has_ewma = false;
     _consecutive_losses = 0;
+    _consecutive_successes = 0;
     _last_confirmation_ms = 0;
     _has_confirmation = false;
     (void)now_ms;
@@ -50,6 +51,7 @@ public:
   int8_t ceiling() const { return _ceiling_dbm; }
   int8_t current() const { return _current_dbm; }
   uint8_t consecutiveLosses() const { return _consecutive_losses; }
+  uint8_t consecutiveSuccesses() const { return _consecutive_successes; }
   bool hasConfirmation() const { return _has_confirmation; }
   float ewmaMarginDb() const { return _ewma_margin_db; }
 
@@ -71,6 +73,7 @@ public:
       _has_confirmation = false;
       _has_ewma = false;
       _consecutive_losses = 0;
+      _consecutive_successes = 0;
       if (_cfg.hybrid_enabled) {
         _current_dbm = hybridStart();
         return _current_dbm;
@@ -104,11 +107,24 @@ public:
     _has_confirmation = true;
     _last_confirmation_ms = now_ms;
     _consecutive_losses = 0;
+    if (_consecutive_successes < 255) _consecutive_successes++;
 
     if (!_cfg.enabled) return;
     float excess = _ewma_margin_db - (float)_cfg.target_margin_db;
     int16_t adjust = 0;
-    if (excess > 2.0f) {
+    if (_cfg.hybrid_enabled) {
+      // Hybrid probe-down: earn each 2 dB reduction with three consecutive
+      // confirmations. This replaces the per-confirmation margin step-down
+      // in hybrid mode so the two rules do not stack. A weak-margin success
+      // still steps back up and restarts the count.
+      if (excess < -2.0f) {
+        adjust = 2;
+        _consecutive_successes = 0;
+      } else if (_consecutive_successes >= 3) {
+        adjust = -2;
+        _consecutive_successes = 0;
+      }
+    } else if (excess > 2.0f) {
       adjust = -2;  // strong margin: step down at most 2 dB per confirmation
     } else if (excess < -2.0f) {
       adjust = 2;   // weak margin: step up, capped
@@ -118,13 +134,16 @@ public:
   }
 
   // Power for a hybrid resend after a loss at power_dbm. attempt is the
-  // 1-based index of the transmission that just failed; the fourth
-  // transmission always uses the ceiling, so a remembered floor start
-  // walks e.g. 2 -> 8 -> 14 -> ceiling and a mid start 12 -> 18 -> ceiling.
+  // 1-based index of the transmission that just failed. The ladder is
+  // coarse-to-fine: +6, +6, +3, +3 dB, then the ceiling on the sixth
+  // transmission. A remembered floor start therefore walks
+  // 2 -> 8 -> 14 -> 17 -> 20 -> ceiling, while a mid start reaches the
+  // ceiling sooner (12 -> 18 -> ceiling at a 22 dBm ceiling).
   int8_t escalationPower(int8_t power_dbm, uint8_t attempt) const {
     if (!_cfg.enabled || !_cfg.hybrid_enabled) return _ceiling_dbm;
-    if (attempt >= 3) return _ceiling_dbm;
-    int16_t next = (int16_t)power_dbm + 6;
+    if (attempt >= 5) return _ceiling_dbm;
+    int16_t step = (attempt <= 2) ? 6 : 3;
+    int16_t next = (int16_t)power_dbm + step;
     if (next > _ceiling_dbm) next = _ceiling_dbm;
     int8_t lo = _cfg.floor_dbm;
     if (lo > _ceiling_dbm) lo = _ceiling_dbm;
@@ -137,10 +156,11 @@ public:
   void onLoss(uint32_t now_ms) {
     (void)now_ms;
     if (_consecutive_losses < 255) _consecutive_losses++;
+    _consecutive_successes = 0;
     if (!_cfg.enabled) return;
     if (_cfg.hybrid_enabled) {
-      // Fast escalation: the resend (flood) or the app retry (direct)
-      // goes out 6 dB hotter, capped at the ceiling.
+      // Coarse-to-fine escalation: the resend (flood) or the app retry
+      // (direct) follows the +6/+6/+3/+3/ceiling ladder.
       _current_dbm = escalationPower(_current_dbm, _consecutive_losses);
     } else if (_consecutive_losses >= 2) {
       _current_dbm = _ceiling_dbm;
@@ -174,5 +194,6 @@ private:
   bool _has_ewma = false;
   bool _has_confirmation = false;
   uint8_t _consecutive_losses = 0;
+  uint8_t _consecutive_successes = 0;
   uint32_t _last_confirmation_ms = 0;
 };

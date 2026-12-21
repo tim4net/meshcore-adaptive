@@ -45,11 +45,13 @@ cold start:
 - Recent confirmation: start at the remembered learned power.
 - No recent confirmation: start at `adaptive.hybrid_start`
   (default 12 dBm, clamped to [floor, ceiling]).
+- After three consecutive confirmations with no intervening loss,
+  current power probes down 2 dB and the success count restarts.
 - Channel/flood text with no heard repeat before the echo deadline is
-  resent hotter: +6 dB per miss, fourth transmission always at the
-  ceiling (e.g. 12 -> 18 -> ceiling, or remembered 2 -> 8 -> 14 ->
-  ceiling). The resend is the same packet; nodes that already saw it
-  suppress the duplicate.
+  resent hotter on a coarse-to-fine ladder: +6, +6, +3, +3 dB, then
+  the ceiling on the sixth transmission (e.g. 12 -> 18 -> ceiling,
+  or remembered 2 -> 8 -> 14 -> 17 -> 20 -> ceiling). The resend is
+  the same packet; nodes that already saw it suppress the duplicate.
 - Direct messages keep app retry; the retry picks up the escalated
   power after the ACK-timeout loss.
 - Urgent presets, adverts, control traffic, and forwarding always use

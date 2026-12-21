@@ -109,20 +109,51 @@ TEST(AdaptiveTx, HybridColdStartMidAndEscalates) {
   auto c = makeHybrid();
   EXPECT_EQ(c.selectPower(0), 12);          // no confirmation: mid start
   EXPECT_EQ(c.escalationPower(12, 1), 18);  // first miss: +6
-  EXPECT_EQ(c.escalationPower(18, 2), 22);  // second miss: ceiling
-  EXPECT_EQ(c.escalationPower(14, 3), 22);  // fourth transmission: ceiling
+  EXPECT_EQ(c.escalationPower(18, 2), 22);  // second miss: +6, capped
   c.onLoss(1000);
   EXPECT_EQ(c.current(), 18);
   c.onLoss(2000);
   EXPECT_EQ(c.current(), 22);
 }
 
+TEST(AdaptiveTx, HybridCoarseToFineLadder) {
+  auto c = makeHybrid();
+  EXPECT_EQ(c.escalationPower(2, 1), 8);    // +6
+  EXPECT_EQ(c.escalationPower(8, 2), 14);   // +6
+  EXPECT_EQ(c.escalationPower(14, 3), 17);  // +3
+  EXPECT_EQ(c.escalationPower(17, 4), 20);  // +3
+  EXPECT_EQ(c.escalationPower(20, 5), 22);  // sixth transmission: ceiling
+  EXPECT_EQ(c.escalationPower(20, 6), 22);
+}
+
+TEST(AdaptiveTx, HybridProbeDownAfterThreeSuccesses) {
+  auto c = makeHybrid();
+  c.onConfirmation(11.5f, 9, 1000);
+  EXPECT_EQ(c.current(), 22);
+  EXPECT_EQ(c.consecutiveSuccesses(), 1);
+  c.onConfirmation(11.5f, 9, 2000);
+  EXPECT_EQ(c.current(), 22);
+  EXPECT_EQ(c.consecutiveSuccesses(), 2);
+  c.onConfirmation(11.5f, 9, 3000);
+  EXPECT_EQ(c.current(), 20);  // third success probes down 2 dB
+  EXPECT_EQ(c.consecutiveSuccesses(), 0);
+  // A loss restarts the success count.
+  c.onConfirmation(11.5f, 9, 4000);
+  c.onConfirmation(11.5f, 9, 5000);
+  c.onLoss(6000);
+  EXPECT_EQ(c.consecutiveSuccesses(), 0);
+  c.onConfirmation(11.5f, 9, 7000);
+  c.onConfirmation(11.5f, 9, 8000);
+  EXPECT_EQ(c.consecutiveSuccesses(), 2);
+}
+
 TEST(AdaptiveTx, HybridRememberedPowerThenStaleMid) {
   auto c = makeHybrid();
   c.onConfirmation(11.5f, 9, 1000);
   c.onConfirmation(11.5f, 9, 2000);
-  EXPECT_EQ(c.selectPower(3000), 18);  // remembered learned power
-  uint32_t expired = 2000 + 61UL * 60UL * 1000UL;
+  c.onConfirmation(11.5f, 9, 3000);
+  EXPECT_EQ(c.selectPower(4000), 20);  // remembered probed-down power
+  uint32_t expired = 3000 + 61UL * 60UL * 1000UL;
   EXPECT_EQ(c.selectPower(expired), 12);  // stale: back to mid start
   EXPECT_FALSE(c.hasConfirmation());
 }

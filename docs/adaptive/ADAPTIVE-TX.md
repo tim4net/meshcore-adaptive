@@ -111,9 +111,16 @@ for not spending ceiling power on the common good-coverage case:
 - No recent confirmation (boot, or confirmation older than 60
   minutes): start at the hybrid start power, clamped to
   [floor, ceiling].
+- Probe-down is earned, not assumed: after three consecutive
+  confirmations with no intervening loss, current power drops 2 dB
+  for the next send and the success count restarts. In hybrid mode
+  this replaces the per-confirmation margin step-down so the two
+  rules do not stack; a weak-margin confirmation still steps power
+  back up and restarts the count.
 - Channel/flood text with no heard repeat before the echo deadline is
-  resent as the same packet at +6 dB per miss; the fourth
-  transmission always uses the ceiling. Nodes that already saw the
+  resent as the same packet on a coarse-to-fine ladder: +6, +6, +3,
+  +3 dB, then the ceiling on the sixth transmission (for example
+  2 -> 8 -> 14 -> 17 -> 20 -> ceiling). Nodes that already saw the
   packet suppress the duplicate.
 - Direct messages keep app retry; the retry picks up the escalated
   power after the ACK-timeout loss.
