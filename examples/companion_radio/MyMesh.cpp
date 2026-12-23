@@ -2496,24 +2496,26 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   if (memcmp(command, "set wifi.ssid ", 14) == 0) {
     StrHelper::strncpy(_prefs.wifi_ssid, &command[14], sizeof(_prefs.wifi_ssid));
     savePrefs();
-    sprintf(reply, "> wifi.ssid is now %s (set wifi.pwd too, then reboot)", _prefs.wifi_ssid);
+    sprintf(reply, "> wifi.ssid is now %s (set wifi.pwd too, then set wifi.enabled 1)", _prefs.wifi_ssid);
     return true;
   }
   if (memcmp(command, "set wifi.pwd ", 13) == 0) {
     StrHelper::strncpy(_prefs.wifi_pwd, &command[13], sizeof(_prefs.wifi_pwd));
     savePrefs();
-    strcpy(reply, "> wifi.pwd updated (reboot to apply)");
+    strcpy(reply, "> wifi.pwd updated");
     return true;
   }
   if (strcmp(command, "get wifi.pwd") == 0) {
-    sprintf(reply, "> %s", _prefs.wifi_pwd);
+    // Never echo the password: this CLI is reachable over the
+    // unauthenticated WiFi TCP companion port.
+    strcpy(reply, _prefs.wifi_pwd[0] ? "> (set)" : "> (not set)");
     return true;
   }
   if (strcmp(command, "set wifi.clear") == 0) {
     _prefs.wifi_ssid[0] = 0;
     _prefs.wifi_pwd[0] = 0;
     savePrefs();
-    strcpy(reply, "> wifi config cleared (reboot to apply)");
+    strcpy(reply, "> wifi config cleared");
     return true;
   }
   if (strcmp(command, "get wifi.ssid") == 0) {
@@ -2523,7 +2525,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   if (memcmp(command, "set wifi.enabled ", 17) == 0) {
     _prefs.wifi_enabled = atoi(&command[17]) ? 1 : 0;
     savePrefs();
-    sprintf(reply, "> wifi.enabled is now %d (reboot to apply)", _prefs.wifi_enabled);
+    sprintf(reply, "> wifi.enabled is now %d (power-gated: USB host + batt>25%%)", _prefs.wifi_enabled);
     return true;
   }
   if (strcmp(command, "get wifi.enabled") == 0) {

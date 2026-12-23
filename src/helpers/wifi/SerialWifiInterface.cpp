@@ -4,6 +4,17 @@
 void SerialWifiInterface::begin(int port) {
   // wifi setup is handled outside of this class, only starts the server
   server.begin(port);
+  _started = true;
+}
+
+void SerialWifiInterface::stop() {
+  if (!_started) return;
+  _started = false;
+  deviceConnected = false;
+  client.stop();
+  server.end();
+  clearBuffers();
+  resetReceivedFrameHeader();
 }
 
 // ---------- public methods
@@ -19,6 +30,7 @@ void SerialWifiInterface::disable() {
 }
 
 size_t SerialWifiInterface::writeFrame(const uint8_t src[], size_t len) {
+  if (!_started) return 0;
   if (len > MAX_FRAME_SIZE) {
     WIFI_DEBUG_PRINTLN("writeFrame(), frame too big, len=%d\n", len);
     return 0;
@@ -53,6 +65,7 @@ void SerialWifiInterface::resetReceivedFrameHeader() {
 }
 
 size_t SerialWifiInterface::checkRecvFrame(uint8_t dest[]) {
+  if (!_started) return 0;
   // check if new client connected
   auto newClient = server.available();
   if (newClient) {

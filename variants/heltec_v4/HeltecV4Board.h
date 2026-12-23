@@ -31,6 +31,11 @@ public:
   void onAfterTransmit(void) override;
   void powerOff() override;
   uint16_t getBattMilliVolts() override;
+  // External power sense: the V4 has no VBUS/charger-status GPIO (CN3165
+  // charger, status LED only), so this reports a USB host enumerating
+  // the native USB Serial/JTAG (SOF frames present). A dumb wall
+  // charger or charge-only cable is NOT detectable and reads as battery.
+  bool isExternalPowered() override;
   bool setAdcMultiplier(float multiplier) override {
     if (multiplier == 0.0f) {
       adc_mult = ADC_MULTIPLIER;

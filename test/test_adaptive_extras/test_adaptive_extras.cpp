@@ -144,6 +144,90 @@ TEST(SosBeacon, DisarmAndMillisWrap) {
   EXPECT_FALSE(sos.due(due_at + 60000));
 }
 
+TEST(WifiPowerGate, StartsOnlyOnPowerAbove25AfterDebounce) {
+  WifiPowerGate gate;
+  using Action = WifiPowerGate::Action;
+  // On battery, never starts regardless of charge.
+  EXPECT_EQ(Action::None, gate.update(0, true, false, 90));
+  EXPECT_EQ(Action::None, gate.update(60000, true, false, 90));
+  // Power appears: debounce first.
+  EXPECT_EQ(Action::None, gate.update(100000, true, true, 90));
+  EXPECT_EQ(Action::None, gate.update(102999, true, true, 90));
+  EXPECT_EQ(Action::Start, gate.update(103000, true, true, 90));
+  EXPECT_TRUE(gate.active());
+  // No repeated Start while active.
+  EXPECT_EQ(Action::None, gate.update(104000, true, true, 90));
+}
+
+TEST(WifiPowerGate, BatteryThresholdAndUnknown) {
+  WifiPowerGate gate;
+  using Action = WifiPowerGate::Action;
+  // Exactly 25% is not above 25%; unknown battery never starts.
+  EXPECT_EQ(Action::None, gate.update(0, true, true, 25));
+  EXPECT_EQ(Action::None, gate.update(10000, true, true, 25));
+  EXPECT_EQ(Action::None, gate.update(20000, true, true, -1));
+  EXPECT_EQ(Action::Start, gate.update(30000, true, true, 26));
+}
+
+TEST(WifiPowerGate, UnconfiguredNeverStartsAndStopsImmediately) {
+  WifiPowerGate gate;
+  using Action = WifiPowerGate::Action;
+  EXPECT_EQ(Action::None, gate.update(0, false, true, 90));
+  EXPECT_EQ(Action::None, gate.update(10000, false, true, 90));
+  // Configuring starts the power debounce from scratch.
+  EXPECT_EQ(Action::None, gate.update(20000, true, true, 90));
+  EXPECT_EQ(Action::Start, gate.update(23000, true, true, 90));
+  EXPECT_EQ(Action::Stop, gate.update(24000, false, true, 90));
+  EXPECT_FALSE(gate.active());
+}
+
+TEST(WifiPowerGate, PowerLossGraceRidesOutReplug) {
+  WifiPowerGate gate;
+  using Action = WifiPowerGate::Action;
+  EXPECT_EQ(Action::None, gate.update(0, true, true, 90));
+  EXPECT_EQ(Action::Start, gate.update(3000, true, true, 90));
+  // Unplug, replug inside the grace period: no flap.
+  EXPECT_EQ(Action::None, gate.update(10000, true, false, 90));
+  EXPECT_EQ(Action::None, gate.update(20000, true, false, 90));
+  EXPECT_EQ(Action::None, gate.update(24000, true, true, 90));
+  EXPECT_TRUE(gate.active());
+  // Unplug for good: stops once grace expires.
+  EXPECT_EQ(Action::None, gate.update(30000, true, false, 90));
+  EXPECT_EQ(Action::None, gate.update(44999, true, false, 90));
+  EXPECT_EQ(Action::Stop, gate.update(45000, true, false, 90));
+  // Replug restarts after debounce.
+  EXPECT_EQ(Action::None, gate.update(50000, true, true, 90));
+  EXPECT_EQ(Action::Start, gate.update(53000, true, true, 90));
+}
+
+TEST(WifiPowerGate, LowBatteryHysteresisSustained) {
+  WifiPowerGate gate;
+  using Action = WifiPowerGate::Action;
+  EXPECT_EQ(Action::None, gate.update(0, true, true, 90));
+  EXPECT_EQ(Action::Start, gate.update(3000, true, true, 90));
+  // Sag into the 21..25 band: hysteresis keeps it running.
+  EXPECT_EQ(Action::None, gate.update(10000, true, true, 22));
+  EXPECT_EQ(Action::None, gate.update(100000, true, true, 22));
+  // Brief dip to 20 (TX sag) then recovery: no stop.
+  EXPECT_EQ(Action::None, gate.update(110000, true, true, 20));
+  EXPECT_EQ(Action::None, gate.update(120000, true, true, 40));
+  EXPECT_EQ(Action::None, gate.update(200000, true, true, 40));
+  // Sustained at/below 20 for 30 s: stop even on power.
+  EXPECT_EQ(Action::None, gate.update(210000, true, true, 19));
+  EXPECT_EQ(Action::None, gate.update(239999, true, true, 19));
+  EXPECT_EQ(Action::Stop, gate.update(240000, true, true, 19));
+}
+
+TEST(WifiPowerGate, MillisWrap) {
+  WifiPowerGate gate;
+  using Action = WifiPowerGate::Action;
+  uint32_t t0 = 0xFFFFF000u;
+  EXPECT_EQ(Action::None, gate.update(t0, true, true, 90));
+  EXPECT_EQ(Action::Start, gate.update(t0 + 3000, true, true, 90));
+  EXPECT_EQ(Action::None, gate.update(t0 + 4000, true, false, 90));
+  EXPECT_EQ(Action::Stop, gate.update(t0 + 4000 + 15000, true, false, 90));
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

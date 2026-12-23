@@ -25,6 +25,20 @@ claim.
   builds keep the enabled default. Note: units provisioned before this
   change may have `wifi_enabled=1` saved in prefs; set
   `wifi.enabled 0` explicitly on those.
+- **WiFi power gate** (BLE companion builds, ESP32): with
+  `wifi.enabled 1` and an SSID set, the WiFi TCP companion interface
+  (port 5000, unauthenticated) plus mDNS start/stop at runtime instead
+  of at boot. Start requires external power sustained 3 s and battery
+  above 25%; stop on power loss after a 15 s grace, battery at/below
+  20% sustained 30 s, or prefs being cleared/disabled (immediate).
+  CLI prefs edits apply live, no reboot. BLE runs throughout, and a
+  desktop client can hold the TCP interface while a phone holds BLE.
+  External-power sense is board-specific: on Heltec V4 there is no
+  VBUS/charger GPIO, so it is a USB host enumerating the native USB
+  Serial/JTAG — a computer/dock counts, a dumb wall charger or
+  charge-only cable does not and cannot be detected. WiFi-only builds
+  are not gated (headless docked nodes keep always-on WiFi). Only run
+  the TCP companion on a trusted LAN; never port-forward it.
 - **Idle yield** (ESP32): the companion loop delays 1 ms when no
   outbound work is queued, letting FreeRTOS/BLE tasks run instead of
   busy-spinning. This is not light sleep.

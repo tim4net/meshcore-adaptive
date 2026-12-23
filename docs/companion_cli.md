@@ -441,6 +441,13 @@ Radio parameters are common to all roles and handled by `CommonRadioPrefs`.
 
 ### Wifi
 
+On BLE companion builds (ESP32) WiFi is power-gated at runtime: with
+`wifi.enabled 1` and an SSID set, the TCP companion interface (port
+5000, unauthenticated — trusted LAN only) starts when external USB-host
+power is present and battery is above 25%, and stops when power goes
+away or battery falls to 20%. Prefs edits apply live, no reboot.
+`get wifi.pwd` never echoes the password, only `(set)` / `(not set)`.
+
 #### Get status
 **Usage:**
 - `get wifi.status`

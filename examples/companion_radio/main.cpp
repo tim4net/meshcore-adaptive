@@ -126,11 +126,151 @@ void halt() {
 #ifdef ENABLE_WIFI_INTERFACE
   bool wifi_needs_reconnect = false;
   unsigned long last_wifi_reconnect_attempt = 0;
-  char wifi_ssid[33] = WIFI_SSID;   // replaced by stored prefs at boot, if set
+  char wifi_ssid[33] = WIFI_SSID;   // replaced by stored prefs, if set
   char wifi_pwd[64] = WIFI_PWD;
   bool wifi_was_connected = false;
-  bool wifi_enabled = false;   // set at boot from prefs; false also when the effective SSID is blank
+  bool wifi_enabled = false;   // configured: pref enabled && effective SSID non-blank
 #endif
+
+// The power gate applies to BLE companion builds only: a WiFi-only
+// build is a headless docked node by definition and keeps boot-time
+// always-on WiFi (a wall charger cannot be sensed anyway).
+#if defined(ENABLE_WIFI_INTERFACE) && defined(ESP32) && defined(BLE_PIN_CODE)
+#define WIFI_POWER_GATE 1
+#endif
+
+#ifdef WIFI_POWER_GATE
+// Runtime WiFi power gate (meshcore-adaptive): on ESP32 the WiFi
+// companion interface is not boot-time anymore. It starts/stops at
+// runtime while configured, external (USB host) power is present, and
+// battery is above 25% — see adaptive_extras::WifiPowerGate. BLE runs
+// throughout; the TCP companion port is unauthenticated, so it only
+// exists while the node is docked on power.
+#include <helpers/AdaptiveExtras.h>
+static adaptive_extras::WifiPowerGate wifi_gate;
+static bool wifi_active = false;
+static bool wifi_mdns_started = false;
+static unsigned long wifi_gate_last_eval = 0;
+
+// Pull effective SSID/password/enabled from prefs. Returns true when
+// anything changed, so a CLI prefs edit applies live (gate restarts).
+static bool syncWifiPrefs() {
+  const char* eff_ssid = the_mesh.getNodePrefs()->wifi_ssid[0]
+      ? the_mesh.getNodePrefs()->wifi_ssid : WIFI_SSID;
+  const char* eff_pwd = the_mesh.getNodePrefs()->wifi_ssid[0]
+      ? the_mesh.getNodePrefs()->wifi_pwd : WIFI_PWD;
+  bool configured = the_mesh.getNodePrefs()->wifi_enabled && eff_ssid[0];
+  bool changed = configured != wifi_enabled ||
+                 strcmp(eff_ssid, wifi_ssid) != 0 ||
+                 strcmp(eff_pwd, wifi_pwd) != 0;
+  if (changed) {
+    strncpy(wifi_ssid, eff_ssid, sizeof(wifi_ssid) - 1);
+    wifi_ssid[sizeof(wifi_ssid) - 1] = 0;
+    strncpy(wifi_pwd, eff_pwd, sizeof(wifi_pwd) - 1);
+    wifi_pwd[sizeof(wifi_pwd) - 1] = 0;
+    wifi_enabled = configured;
+  }
+  return changed;
+}
+
+static void startWifiMdns() {
+#ifdef HAS_ESP_MDNS
+  if (wifi_mdns_started) return;
+  const char* nodeName = the_mesh.getNodeName();
+  // "meshcore_" prefix + sanitized node name, capped at 63 chars
+  char mdnsName[64];
+  const size_t prefixLen = snprintf(mdnsName, sizeof(mdnsName), "meshcore_");
+  size_t pos = prefixLen;
+  for (size_t i = 0; nodeName[i] != '\0' && pos < sizeof(mdnsName) - 1; ++i) {
+    const char c = nodeName[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_') {
+      mdnsName[pos++] = c;
+    }
+  }
+  mdnsName[pos] = '\0';
+  if (!MDNS.begin(mdnsName)) {
+    WIFI_DEBUG_PRINTLN("mDNS failed to start!");
+    return;
+  }
+  MDNS.addService("meshcore", "tcp", TCP_PORT);
+  MDNS.addServiceTxt("meshcore", "tcp", "node-name", nodeName);
+  MDNS.addServiceTxt("meshcore", "tcp", "firmware-version", FIRMWARE_VERSION);
+  char protocol[12];
+  snprintf(protocol, sizeof(protocol), "%d", (int)FIRMWARE_VER_CODE);
+  MDNS.addServiceTxt("meshcore", "tcp", "protocol-version", (const char*)protocol);
+  MDNS.addServiceTxt("meshcore", "tcp", "build-date", __DATE__);
+  MDNS.addServiceTxt("meshcore", "tcp", "build-time", __TIME__);
+  wifi_mdns_started = true;
+#endif
+}
+
+static void startWifi() {
+  board.setInhibitSleep(true);   // prevent sleep while WiFi is active
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WIFI_DEBUG_PRINTLN("power gate: starting WiFi, connecting to %s", wifi_ssid);
+  WiFi.begin(wifi_ssid, wifi_pwd);
+  wifi_interface.begin(TCP_PORT);
+  wifi_interface.enable();
+  wifi_active = true;
+  wifi_needs_reconnect = false;
+  last_wifi_reconnect_attempt = millis();
+}
+
+static void stopWifi() {
+  WIFI_DEBUG_PRINTLN("power gate: stopping WiFi");
+  wifi_interface.stop();
+  wifi_interface.disable();
+#ifdef HAS_ESP_MDNS
+  if (wifi_mdns_started) {
+    MDNS.end();
+    wifi_mdns_started = false;
+  }
+#endif
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  board.setInhibitSleep(false);
+  wifi_active = false;
+  wifi_needs_reconnect = false;
+}
+
+static void wifiGateLoop() {
+  unsigned long now = millis();
+  if (now - wifi_gate_last_eval < 2000) return;
+  wifi_gate_last_eval = now;
+
+  if (syncWifiPrefs()) {
+    // Prefs edited via CLI: apply live. Stop now; the fresh gate
+    // restarts after its power debounce if still configured.
+    if (wifi_active) stopWifi();
+    wifi_gate = adaptive_extras::WifiPowerGate();
+    WIFI_DEBUG_PRINTLN("wifi prefs changed, configured=%d", (int)wifi_enabled);
+  }
+
+  int batt_pct = adaptive_extras::batteryPercentFromMilliVolts(
+      board.getBattMilliVolts());
+  auto action = wifi_gate.update(now, wifi_enabled,
+                                 board.isExternalPowered(), batt_pct);
+  if (action == adaptive_extras::WifiPowerGate::Action::Start) {
+    startWifi();
+  } else if (action == adaptive_extras::WifiPowerGate::Action::Stop) {
+    stopWifi();
+  }
+
+  // mDNS once we actually have an IP; stays up across reconnects
+  // while the gate holds WiFi active.
+  if (wifi_active && WiFi.status() == WL_CONNECTED) {
+    startWifiMdns();
+  }
+  if (!wifi_active) {
+    // interface_manager.enable() at startInterface flips every
+    // interface on; keep the gated-off WiFi interface out of the
+    // broadcast set (its I/O is _started-guarded regardless).
+    wifi_interface.disable();
+  }
+}
+#endif  // WIFI_POWER_GATE
 
 #if defined(DISPLAY_CLASS) && defined(EINK_REFRESH_LOOP)
 static void loopDuringDisplayRefresh();
@@ -222,6 +362,25 @@ void setup() {
 
 // add wifi interface
 #ifdef ENABLE_WIFI_INTERFACE
+#ifdef WIFI_POWER_GATE
+  // Runtime power gate owns start/stop (see wifiGateLoop); setup only
+  // registers the interface and the reconnect event handler. WiFi does
+  // not start at boot unless the gate sees external power + battery.
+  syncWifiPrefs();
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info){
+      if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+          WIFI_DEBUG_PRINTLN("WiFi disconnected (reason=%s). Flagging for reconnect...",
+            WiFi.disconnectReasonName((wifi_err_reason_t)info.wifi_sta_disconnected.reason));
+          if (wifi_active) wifi_needs_reconnect = true;
+      } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+          WIFI_DEBUG_PRINTLN("WiFi connected successfully!");
+          wifi_needs_reconnect = false;
+      }
+  });
+  interface_manager.addInterface(InterfaceType::WiFi, &wifi_interface);
+  wifi_interface.disable();
+  WIFI_DEBUG_PRINTLN("wifi configured=%d, power gate armed", (int)wifi_enabled);
+#else
   // use wifi ssid and password from prefs if ssid is not empty, otherwise use the build flag defaults
   if (the_mesh.getNodePrefs()->wifi_ssid[0]) {
     strcpy(wifi_ssid, the_mesh.getNodePrefs()->wifi_ssid);
@@ -233,7 +392,6 @@ void setup() {
 #if defined(ESP32)
     board.setInhibitSleep(true);   // prevent sleep when WiFi is active
     WiFi.setAutoReconnect(true);
-
     WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info){
         if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
             WIFI_DEBUG_PRINTLN("WiFi disconnected (reason=%s). Flagging for reconnect...",
@@ -245,7 +403,6 @@ void setup() {
         }
     });
 #endif
-
     WIFI_DEBUG_PRINTLN("connecting to %s", wifi_ssid);
 
 #if defined(RP2040_PLATFORM)
@@ -262,7 +419,8 @@ void setup() {
   } else {
     WIFI_DEBUG_PRINTLN("wifi disabled");
   }
-#endif
+#endif  // WIFI_POWER_GATE vs legacy boot-time wifi
+#endif  // ENABLE_WIFI_INTERFACE
 
 // add usb interface
 #if defined(ENABLE_USB_INTERFACE)
@@ -276,7 +434,8 @@ void setup() {
   interface_manager.addInterface(InterfaceType::Ethernet, &ethernet_interface);
 #endif
 
-#ifdef HAS_ESP_MDNS
+#if defined(HAS_ESP_MDNS) && !defined(WIFI_POWER_GATE)
+  // ESP32 mDNS is started by the WiFi power gate once an IP lands.
   // Battery (meshcore-adaptive): mDNS only when WiFi actually started.
   if (wifi_enabled) {
   const char* nodeName = the_mesh.getNodeName();
@@ -379,7 +538,14 @@ void loop() {
   }
 
 #ifdef ENABLE_WIFI_INTERFACE
+#ifdef WIFI_POWER_GATE
+  wifiGateLoop();
+  // Reconnect only while the power gate holds WiFi active; a gated-off
+  // radio must not chase the AP on battery.
+  if (wifi_active) {
+#else
   if (wifi_enabled) {
+#endif
     // RP2040 has no WiFi event callbacks, so poll the link state instead
   #if defined(RP2040_PLATFORM)
       wifi_needs_reconnect = (WiFi.status() != WL_CONNECTED);

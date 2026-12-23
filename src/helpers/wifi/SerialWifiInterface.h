@@ -6,6 +6,7 @@
 class SerialWifiInterface : public BaseSerialInterface {
   bool deviceConnected;
   bool _isEnabled;
+  bool _started;   // server listening; runtime power gate starts/stops it
   unsigned long _last_write;
   unsigned long adv_restart_time;
 
@@ -38,6 +39,7 @@ public:
   SerialWifiInterface() : server(WiFiServer()), client(WiFiClient()) {
     deviceConnected = false;
     _isEnabled = false;
+    _started = false;
     _last_write = 0;
     send_queue_len = recv_queue_len = 0;
     received_frame_header.type = 0;
@@ -45,6 +47,10 @@ public:
   }
 
   void begin(int port);
+  // Stop listening and drop any connected client (runtime power gate).
+  // begin() may be called again afterwards to restart the server.
+  void stop();
+  bool isStarted() const { return _started; }
 
   // BaseSerialInterface methods
   void enable() override;

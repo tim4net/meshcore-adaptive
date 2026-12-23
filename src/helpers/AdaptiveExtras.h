@@ -169,4 +169,103 @@ private:
   uint16_t _max_bursts = kDefaultBursts;
 };
 
+// ---- WiFi power gate --------------------------------------------------------
+// WiFi companion interface runtime gating: the TCP companion port is
+// unauthenticated and WiFi is the hungriest radio on the board, so it
+// only runs while the node is on external power with charge to spare.
+// Start: configured (pref enabled + SSID set), external power sustained
+// past a short debounce, battery strictly above 25%. Stop: unconfigured
+// (immediate), external power gone past a grace period (rides out a
+// replug / host sleep blip without flapping the interface), or battery
+// at/below 20% sustained (hysteresis band + sustain so a TX voltage sag
+// cannot bounce it). Unknown battery (-1) never starts WiFi and never
+// stops it either; the power gate alone still protects the pack.
+// "External power" is whatever the board can actually sense (on Heltec
+// V4: a USB host enumerating the native USB Serial/JTAG; a dumb wall
+// charger is not detectable and does not count).
+class WifiPowerGate {
+public:
+  enum class Action { None, Start, Stop };
+
+  static constexpr int kBattOnPct = 25;    // start when strictly above
+  static constexpr int kBattOffPct = 20;   // stop at or below, sustained
+  static constexpr uint32_t kPowerDebounceMs = 3000;
+  static constexpr uint32_t kPowerLossGraceMs = 15000;
+  static constexpr uint32_t kLowBattSustainMs = 30000;
+
+  bool active() const { return _active; }
+
+  Action update(uint32_t now_ms, bool configured, bool external_power,
+                int batt_pct) {
+    if (!configured) {
+      _power_since_valid = false;
+      _power_lost_since_valid = false;
+      _low_batt_since_valid = false;
+      if (_active) {
+        _active = false;
+        return Action::Stop;
+      }
+      return Action::None;
+    }
+
+    if (external_power) {
+      if (!_power_since_valid) {
+        _power_since = now_ms;
+        _power_since_valid = true;
+      }
+      _power_lost_since_valid = false;
+    } else {
+      if (!_power_lost_since_valid) {
+        _power_lost_since = now_ms;
+        _power_lost_since_valid = true;
+      }
+      _power_since_valid = false;
+    }
+
+    if (batt_pct >= 0 && batt_pct <= kBattOffPct) {
+      if (!_low_batt_since_valid) {
+        _low_batt_since = now_ms;
+        _low_batt_since_valid = true;
+      }
+    } else {
+      _low_batt_since_valid = false;
+    }
+
+    if (!_active) {
+      if (external_power && _power_since_valid &&
+          elapsed(now_ms, _power_since) >= kPowerDebounceMs &&
+          batt_pct > kBattOnPct) {
+        _active = true;
+        return Action::Start;
+      }
+      return Action::None;
+    }
+
+    if (!external_power && _power_lost_since_valid &&
+        elapsed(now_ms, _power_lost_since) >= kPowerLossGraceMs) {
+      _active = false;
+      return Action::Stop;
+    }
+    if (_low_batt_since_valid &&
+        elapsed(now_ms, _low_batt_since) >= kLowBattSustainMs) {
+      _active = false;
+      return Action::Stop;
+    }
+    return Action::None;
+  }
+
+private:
+  static uint32_t elapsed(uint32_t now_ms, uint32_t since_ms) {
+    return (uint32_t)(now_ms - since_ms);  // wrap-safe for < 49 days
+  }
+
+  bool _active = false;
+  bool _power_since_valid = false;
+  bool _power_lost_since_valid = false;
+  bool _low_batt_since_valid = false;
+  uint32_t _power_since = 0;
+  uint32_t _power_lost_since = 0;
+  uint32_t _low_batt_since = 0;
+};
+
 }  // namespace adaptive_extras

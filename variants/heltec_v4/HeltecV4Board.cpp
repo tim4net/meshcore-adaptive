@@ -1,5 +1,20 @@
 #include "HeltecV4Board.h"
 
+#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1 && \
+    defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+#include <HWCDC.h>
+#define HELTEC_V4_USB_HOST_SENSE 1
+#endif
+
+bool HeltecV4Board::isExternalPowered() {
+#ifdef HELTEC_V4_USB_HOST_SENSE
+  // HWCDC tracks USB Serial/JTAG SOF frames from an enumerating host.
+  return HWCDC::isConnected();
+#else
+  return false;
+#endif
+}
+
 void HeltecV4Board::begin() {
     ESP32Board::begin();
 
