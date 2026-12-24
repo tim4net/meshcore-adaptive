@@ -20,9 +20,13 @@ Triggers: the companion CLI, plus docked auto-check. When WiFi comes up
 (power gate on BLE builds) and every 6 h while it stays up, a node with
 `update.auto_check 1` (default) fetches and verifies the manifest in a
 background task and flags availability in `get update`. With
-`update.auto_apply 1` it also installs a verified newer release and
-reboots. Auto-apply default is set in `CompanionNodePrefs.h`; either
-setting can be turned off per node. Auto-check contacts github.com,
+`update.auto_apply 1` (default since adaptive.15, after three proven
+docked auto-apply cycles on the canary radio) it also installs a
+verified newer release and reboots. Either setting can be turned off
+per node. On BLE builds, applying drops BLE before the download
+(BLE+WiFi+TLS exhausts internal heap; mbedTLS buffers are routed to
+PSRAM) and the reboot restores it; a failed apply leaves BLE down
+until the next reboot, mesh/WiFi continue. Auto-check contacts github.com,
 which sees the node's public IP; turn it off if that matters.
 
 ## Partition layout
