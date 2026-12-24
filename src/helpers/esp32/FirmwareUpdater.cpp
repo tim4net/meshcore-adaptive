@@ -119,12 +119,6 @@ static bool fetchManifest(const Config& cfg, fwupdate::Manifest& m,
   }
   if (!ensureWifi(cfg, reply, reply_size)) return false;
 
-#if defined(BLE_PIN_CODE)
-  // BLE+WiFi+TLS exhausts internal heap mid-download (esp-aes alloc
-  // failure). Applying reboots anyway; drop BLE to free its heap.
-  // On failure BLE stays down until next reboot; mesh/WiFi continue.
-  BLEDevice::deinit(false);  // true crashes: mem already released
-#endif
   HttpGet hg;
   HTTPClient& http = hg.http;
   if (!hg.begin(cfg.manifest_url, 15000)) {
@@ -307,7 +301,10 @@ struct AutoCheckArgs {
 };
 
 void spawnAutoCheck(const Config& cfg) {
+  static unsigned long s_last_spawn = 0;
   if (busy()) return;
+  if (s_last_spawn && millis() - s_last_spawn < 600000UL) return;
+  s_last_spawn = millis();
   AutoCheckArgs* args = new AutoCheckArgs();
   snprintf(args->manifest_url, sizeof(args->manifest_url), "%s",
            cfg.manifest_url ? cfg.manifest_url : "");
