@@ -11,6 +11,9 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/platform.h>
 #include <esp_heap_caps.h>
+#if defined(BLE_PIN_CODE)
+#include <BLEDevice.h>
+#endif
 #include <ed_25519.h>
 #include <cstring>
 #include <cstdio>
@@ -116,6 +119,12 @@ static bool fetchManifest(const Config& cfg, fwupdate::Manifest& m,
   }
   if (!ensureWifi(cfg, reply, reply_size)) return false;
 
+#if defined(BLE_PIN_CODE)
+  // BLE+WiFi+TLS exhausts internal heap mid-download (esp-aes alloc
+  // failure). Applying reboots anyway; drop BLE to free its heap.
+  // On failure BLE stays down until next reboot; mesh/WiFi continue.
+  BLEDevice::deinit(true);
+#endif
   HttpGet hg;
   HTTPClient& http = hg.http;
   if (!hg.begin(cfg.manifest_url, 15000)) {
@@ -207,6 +216,12 @@ static bool applyLocked(const Config& cfg, bool force, char* reply, int reply_si
     return false;
   }
 
+#if defined(BLE_PIN_CODE)
+  // BLE+WiFi+TLS exhausts internal heap mid-download (esp-aes alloc
+  // failure). Applying reboots anyway; drop BLE to free its heap.
+  // On failure BLE stays down until next reboot; mesh/WiFi continue.
+  BLEDevice::deinit(true);
+#endif
   HttpGet hg;
   HTTPClient& http = hg.http;
   if (!hg.begin(m.url, 20000)) {
