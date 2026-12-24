@@ -1,0 +1,108 @@
+name: Upstream companion sync check
+
+# Weekly check for a newer upstream companion release. When one exists,
+# this attempts the merge on a sync branch and opens a PR for human
+# review. It never merges to the base branch itself, never force-pushes,
+# and on conflict it aborts and opens an issue for a human instead.
+# Only the built-in GITHUB_TOKEN is used; no other secrets.
+# NOTE: this file must also live on the default branch (main): GitHub
+# only runs scheduled workflows from the default branch. The job itself
+# checks out BASE_BRANCH (adaptive-v1.19) and syncs companion release
+# tags only -- upstream main commits between releases are not merged.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  BASE_BRANCH: adaptive-v1.19
+  UPSTREAM_REPO: meshcore-dev/MeshCore
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout base branch with full history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+
+      - name: Check upstream companion tags and attempt sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || true
+          git fetch --tags upstream
+
+          # Latest stable companion tag, version-sorted (companion-vX.Y.Z).
+          LATEST_TAG="$(git tag -l 'companion-v*' | sort -V | tail -n 1)"
+          if [ -z "$LATEST_TAG" ]; then
+            echo "No upstream companion tags found; nothing to do."
+            exit 0
+          fi
+          echo "Latest upstream companion tag: $LATEST_TAG"
+
+          if git merge-base --is-ancestor "$LATEST_TAG" HEAD; then
+            echo "Base branch already contains $LATEST_TAG; up to date."
+            exit 0
+          fi
+
+          SYNC_BRANCH="upstream-sync/${LATEST_TAG}"
+          TITLE="Sync upstream ${LATEST_TAG}"
+
+          # De-duplicate: an open PR or issue for this tag means a human
+          # is already on it.
+          if [ -n "$(gh pr list --state open --search "$TITLE in:title" --json number --jq '.[].number')" ]; then
+            echo "Open PR already exists for $LATEST_TAG; skipping."
+            exit 0
+          fi
+          if [ -n "$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[].number')" ]; then
+            echo "Open issue already exists for $LATEST_TAG; skipping."
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "$SYNC_BRANCH" >/dev/null 2>&1; then
+            echo "Sync branch $SYNC_BRANCH already exists; skipping (no force-push)."
+            exit 0
+          fi
+
+          git checkout -b "$SYNC_BRANCH"
+          if git merge --no-edit "$LATEST_TAG"; then
+            echo "Clean merge of $LATEST_TAG."
+            git push origin "$SYNC_BRANCH"
+            gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$SYNC_BRANCH" \
+              --title "$TITLE" \
+              --body "Automated upstream sync: merged \`${LATEST_TAG}\` from \`${UPSTREAM_REPO}\` into \`${BASE_BRANCH}\` with no conflicts.
+
+          Human review required before merging: check the adaptive TX / canned-message diff still behaves as intended, confirm CI (unit tests + Heltec V4 builds) is green, and bench-test before any release. This workflow never merges to the base branch itself."
+          else
+            echo "Merge conflict syncing $LATEST_TAG; aborting for human review."
+            CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
+            git merge --abort
+            gh issue create \
+              --title "$TITLE" \
+              --body "Automated upstream sync of \`${LATEST_TAG}\` from \`${UPSTREAM_REPO}\` into \`${BASE_BRANCH}\` hit merge conflicts and was aborted. No branch was pushed and nothing was force-merged.
+
+          Conflicted files:
+          \`\`\`
+          ${CONFLICTS}
+          \`\`\`
+
+          A human should perform this sync manually, resolve conflicts, run unit tests and Heltec V4 builds, and bench-test before release."
+          fi
