@@ -11,7 +11,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "v1.19.0-adaptive.10"
+#define FIRMWARE_VERSION "v1.19.0-adaptive.11"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
