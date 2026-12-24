@@ -2,7 +2,9 @@
 #include "FirmwareUpdater.h"
 #include <helpers/FirmwareUpdateLogic.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <atomic>
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
@@ -12,6 +14,48 @@
 #include <cstdio>
 
 namespace fwupdate_esp32 {
+
+// One update operation at a time (CLI vs docked auto-check task).
+static std::atomic<bool> s_busy{false};
+struct BusyGuard {
+  bool held = false;
+  BusyGuard() { bool expected = false; held = s_busy.compare_exchange_strong(expected, true); }
+  ~BusyGuard() { if (held) s_busy.store(false); }
+};
+bool busy() { return s_busy.load(); }
+
+// Last completed check, for  flagging. Volatile by design.
+static bool s_last_done = false;
+static bool s_last_available = false;
+static char s_last_version[32] = {0};
+static char s_last_error[64] = {0};
+static void recordCheck(bool available, const char* version, const char* error) {
+  s_last_done = true;
+  s_last_available = available;
+  snprintf(s_last_version, sizeof(s_last_version), "%s", version ? version : "");
+  snprintf(s_last_error, sizeof(s_last_error), "%s", error ? error : "");
+}
+
+// HTTP(S) GET following redirects (GitHub release assets 302 to signed
+// storage URLs). For https the TLS layer is encryption only
+// (setInsecure): authenticity/integrity come from the Ed25519 manifest
+// signature + signed SHA-256, not from the transport or the host, so a
+// compromised mirror/CDN still cannot install unsigned firmware.
+struct HttpGet {
+  WiFiClientSecure secure;
+  HTTPClient http;
+  bool begin(const char* url, int timeout_ms) {
+    http.setTimeout(timeout_ms);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setUserAgent("meshcore-adaptive-updater");
+    if (strncmp(url, "https://", 8) == 0) {
+      secure.setInsecure();
+      secure.setTimeout(timeout_ms / 1000);
+      return http.begin(secure, url);
+    }
+    return http.begin(url);
+  }
+};
 
 static void scheduleRestart() {
   // Let the CLI reply flush over BLE/USB/TCP before rebooting.
@@ -52,9 +96,9 @@ static bool fetchManifest(const Config& cfg, fwupdate::Manifest& m,
   }
   if (!ensureWifi(cfg, reply, reply_size)) return false;
 
-  HTTPClient http;
-  http.setTimeout(15000);
-  if (!http.begin(cfg.manifest_url)) {
+  HttpGet hg;
+  HTTPClient& http = hg.http;
+  if (!hg.begin(cfg.manifest_url, 15000)) {
     snprintf(reply, reply_size, "Error: bad manifest url");
     return false;
   }
@@ -84,27 +128,50 @@ static bool fetchManifest(const Config& cfg, fwupdate::Manifest& m,
 void status(const Config& cfg, char* reply, int reply_size) {
   const esp_partition_t* running = esp_ota_get_running_partition();
   const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  char avail[48];
+  if (!s_last_done) snprintf(avail, sizeof(avail), "unknown");
+  else if (s_last_error[0]) snprintf(avail, sizeof(avail), "error:%s", s_last_error);
+  else snprintf(avail, sizeof(avail), "%s:%s", s_last_available ? "yes" : "no",
+                s_last_version);
   snprintf(reply, reply_size,
-           "> update version=%s slot=%s next=%s url=%s pubkey=%s wifi=%s",
+           "> update version=%s slot=%s next=%s pubkey=%s wifi=%s "
+           "auto_check=%d auto_apply=%d available=%s source=%s",
            cfg.current_version,
            running ? running->label : "?",
            next ? next->label : "none",
-           (cfg.manifest_url && cfg.manifest_url[0]) ? cfg.manifest_url : "(unset)",
            (cfg.pubkey_hex && cfg.pubkey_hex[0]) ? "(set)" : "(unset)",
-           WiFi.status() == WL_CONNECTED ? "connected" : "down");
+           WiFi.status() == WL_CONNECTED ? "connected" : "down",
+           cfg.auto_check ? 1 : 0, cfg.auto_apply ? 1 : 0, avail,
+           cfg.url_is_default ? "github-latest" : "custom");
 }
 
-bool check(const Config& cfg, char* reply, int reply_size) {
+static bool checkLocked(const Config& cfg, char* reply, int reply_size,
+                        bool* available_out) {
   fwupdate::Manifest m;
-  if (!fetchManifest(cfg, m, reply, reply_size)) return false;
+  if (!fetchManifest(cfg, m, reply, reply_size)) {
+    recordCheck(false, "", reply);
+    if (available_out) *available_out = false;
+    return false;
+  }
   int cmp = fwupdate::compareVersions(m.version, cfg.current_version);
+  recordCheck(cmp > 0, m.version, "");
+  if (available_out) *available_out = cmp > 0;
   snprintf(reply, reply_size, "> update available=%s version=%s size=%lu current=%s",
            cmp > 0 ? "yes" : "no", m.version, (unsigned long)m.size,
            cfg.current_version);
   return true;
 }
 
-bool apply(const Config& cfg, bool force, char* reply, int reply_size) {
+bool check(const Config& cfg, char* reply, int reply_size) {
+  BusyGuard guard;
+  if (!guard.held) {
+    snprintf(reply, reply_size, "Error: update operation already running");
+    return false;
+  }
+  return checkLocked(cfg, reply, reply_size, nullptr);
+}
+
+static bool applyLocked(const Config& cfg, bool force, char* reply, int reply_size) {
   fwupdate::Manifest m;
   if (!fetchManifest(cfg, m, reply, reply_size)) return false;
   int cmp = fwupdate::compareVersions(m.version, cfg.current_version);
@@ -120,9 +187,9 @@ bool apply(const Config& cfg, bool force, char* reply, int reply_size) {
     return false;
   }
 
-  HTTPClient http;
-  http.setTimeout(20000);
-  if (!http.begin(m.url)) {
+  HttpGet hg;
+  HTTPClient& http = hg.http;
+  if (!hg.begin(m.url, 20000)) {
     snprintf(reply, reply_size, "Error: bad firmware url");
     return false;
   }
@@ -186,7 +253,77 @@ bool apply(const Config& cfg, bool force, char* reply, int reply_size) {
   return true;
 }
 
+bool apply(const Config& cfg, bool force, char* reply, int reply_size) {
+  BusyGuard guard;
+  if (!guard.held) {
+    snprintf(reply, reply_size, "Error: update operation already running");
+    return false;
+  }
+  return applyLocked(cfg, force, reply, reply_size);
+}
+
+struct AutoCheckArgs {
+  char manifest_url[160];
+  char pubkey_hex[65];
+  char wifi_ssid[33];
+  char wifi_pwd[64];
+  char current_version[32];
+  bool auto_apply;
+};
+
+void spawnAutoCheck(const Config& cfg) {
+  if (busy()) return;
+  AutoCheckArgs* args = new AutoCheckArgs();
+  snprintf(args->manifest_url, sizeof(args->manifest_url), "%s",
+           cfg.manifest_url ? cfg.manifest_url : "");
+  snprintf(args->pubkey_hex, sizeof(args->pubkey_hex), "%s",
+           cfg.pubkey_hex ? cfg.pubkey_hex : "");
+  snprintf(args->wifi_ssid, sizeof(args->wifi_ssid), "%s",
+           cfg.wifi_ssid ? cfg.wifi_ssid : "");
+  snprintf(args->wifi_pwd, sizeof(args->wifi_pwd), "%s",
+           cfg.wifi_pwd ? cfg.wifi_pwd : "");
+  snprintf(args->current_version, sizeof(args->current_version), "%s",
+           cfg.current_version ? cfg.current_version : "");
+  args->auto_apply = cfg.auto_apply;
+  BaseType_t ok = xTaskCreate([](void* p) {
+    AutoCheckArgs* a = (AutoCheckArgs*)p;
+    Config c;
+    c.manifest_url = a->manifest_url;
+    c.pubkey_hex = a->pubkey_hex;
+    c.wifi_ssid = a->wifi_ssid;
+    c.wifi_pwd = a->wifi_pwd;
+    c.current_version = a->current_version;
+    c.auto_check = true;
+    c.auto_apply = a->auto_apply;
+    char reply[192];
+    BusyGuard guard;
+    if (guard.held) {
+      bool available = false;
+      if (checkLocked(c, reply, sizeof(reply), &available)) {
+        Serial.printf("update auto-check: %s\n", reply);
+        if (available && a->auto_apply) {
+          if (applyLocked(c, false, reply, sizeof(reply))) {
+            Serial.printf("update auto-apply: %s\n", reply);
+          } else {
+            Serial.printf("update auto-apply failed: %s\n", reply);
+            recordCheck(true, "", reply);
+          }
+        }
+      } else {
+        Serial.printf("update auto-check failed: %s\n", reply);
+      }
+    }
+    delete a;
+    vTaskDelete(nullptr);
+  }, "fwupd_auto", 8192, args, 1, nullptr);
+  if (ok != pdPASS) delete args;
+}
+
 bool rollback(char* reply, int reply_size) {
+  if (busy()) {
+    snprintf(reply, reply_size, "Error: update operation already running");
+    return false;
+  }
   const esp_partition_t* running = esp_ota_get_running_partition();
   const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
   if (!running || !other || other == running) {

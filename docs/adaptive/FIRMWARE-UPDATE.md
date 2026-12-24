@@ -1,14 +1,29 @@
 # Signed firmware update over WiFi (companion builds)
 
 ESP32 companion builds (`ENABLE_FIRMWARE_UPDATE`, on for heltec_v4
-ble/wifi/usb) can pull a signed firmware image over WiFi when docked and
-write it to the inactive OTA slot. There is **no update over the LoRa
-mesh**: at SF9/BW62.5 a ~1.5 MB image is hours of airtime (see below), and
-MeshCore has no such feature. There is also **no automatic update** and
-**no channel/DM trigger** — any channel-key holder must not be able to push
-firmware to crew nodes. The only trigger is the companion CLI (app command
-line over BLE, USB serial, or the WiFi TCP port), i.e. someone already
-paired to that node.
+ble/wifi/usb) pull a signed firmware image over WiFi when docked and
+write it to the inactive OTA slot. Default source is the latest GitHub
+release of this repo, per variant, so a node on its owner's home WiFi
+updates without any LAN server:
+
+    https://github.com/tim4net/meshcore-adaptive/releases/latest/download/manifest-heltec_v4_ble.txt
+
+(`heltec_v4_wifi` / `heltec_v4_usb` for the other builds; a BLE node can
+never fetch a WiFi/USB image.) `set update.url <url>` overrides the
+manifest location for LAN/bench use; `set update.url default` restores
+GitHub. There is **no update over the LoRa mesh**: at SF9/BW62.5 a
+~1.5 MB image is hours of airtime (see below), and MeshCore has no such
+feature. There is **no channel/DM trigger** — any channel-key holder
+must not be able to push firmware to crew nodes.
+
+Triggers: the companion CLI, plus docked auto-check. When WiFi comes up
+(power gate on BLE builds) and every 6 h while it stays up, a node with
+`update.auto_check 1` (default) fetches and verifies the manifest in a
+background task and flags availability in `get update`. With
+`update.auto_apply 1` it also installs a verified newer release and
+reboots. Auto-apply default is set in `CompanionNodePrefs.h`; either
+setting can be turned off per node. Auto-check contacts github.com,
+which sees the node's public IP; turn it off if that matters.
 
 ## Partition layout
 
@@ -33,9 +48,18 @@ upload. Companion builds do not enable it.
   install unsigned firmware.
 - Version must be newer than the running firmware unless
   `update apply force` is used (reinstall/bench testing).
-- The manifest/image may be served over plain HTTP on a LAN: integrity and
-  authenticity come from the signature, not the transport. Confidentiality
-  is not provided; firmware is not secret.
+- The manifest/image may be served over plain HTTP on a LAN, and the
+  GitHub HTTPS fetch follows redirects to asset storage with TLS as
+  encryption only (no CA pinning): integrity and authenticity come from
+  the signature, not the transport or the host. A compromised GitHub
+  account, mirror, or CDN still cannot install unsigned firmware; the
+  worst it can do is withhold updates or replay an older signed release
+  (rejected by the version check unless forced). Confidentiality is not
+  provided; firmware is not secret.
+- Rollback safety: ESP-IDF app rollback is enabled. A freshly updated
+  image stays pending-verify until the mesh loop has run healthily for
+  60 s, then it is marked valid. A crash-looping image never reaches
+  that mark and the bootloader returns to the previous slot on reset.
 - Residual risk: the WiFi TCP companion port (5000) is unauthenticated, so
   anyone who can reach it can already use the node identity and could also
   trigger `update apply`/`update rollback`. They still cannot install
@@ -54,17 +78,22 @@ upload. Companion builds do not enable it.
 ```sh
 # once, on the release machine
 tools/firmware_update_sign.py genkey --key ~/.meshcore-update-key.pem
-# per release
-tools/firmware_update_sign.py sign --key ~/.meshcore-update-key.pem \
-  --bin firmware.bin --version v1.19.0-adaptive.3 \
-  --url http://192.168.1.10:8000/firmware.bin --out manifest.txt
-# serve manifest.txt + firmware.bin on the LAN, then per docked node:
-#   set update.pubkey <hex from genkey>     (once)
-#   set update.url http://192.168.1.10:8000/manifest.txt
-#   update check
-#   update apply        (reboots into the new slot)
-#   update rollback     (reboots back to the previous slot)
-#   get update          (version, slots, config state)
+# per node, once (pubkey + home WiFi); URL defaults to GitHub latest
+#   set update.pubkey <hex from genkey>
+#   set wifi.ssid <home ssid> / set wifi.pwd <pwd> / set wifi.enabled 1
+#   get update          (version, slots, auto flags, availability)
+#   get update.url      (effective manifest URL)
+#   update check / update apply / update rollback
+#   set update.auto_check 0|1 / set update.auto_apply 0|1
+#
+# per release (builds all variants, signs manifests, publishes assets):
+#   1. bump FIRMWARE_VERSION, commit, push (CI gate runs)
+#   2. tools/firmware_release.py --version vX --key <key> --prerelease
+#   3. canary: set update.url <prerelease manifest url> on one node,
+#      prove check/apply/boot/identity/rollback on hardware
+#   4. tools/firmware_release.py --version vX --key <key> \
+#        --canary-note "<what the canary proved>"
+#      (full release; releases/latest now serves it to every node)
 ```
 
 WiFi must be configured (`set wifi.ssid`, `set wifi.pwd`,
@@ -89,3 +118,29 @@ Companion nodes do not advert periodically on their own (repeaters do:
 enables an opt-in zero-hop advert every N minutes (0 = off, default).
 Zero-hop only — it never floods repeaters. Combine with
 `set advert.batt on` for coarse battery in adverts.
+
+## CI gate and the emulator question
+
+`.github/workflows/adaptive-ci.yml` runs on the adaptive branch: native
+unit tests, builds of all three heltec_v4 companion variants, and
+`tools/check_firmware_image.py` (ESP image magic, embedded app-desc
+version matches `FIRMWARE_VERSION`, size fits the 6.25 MB OTA slot).
+That proves the code tests, builds, and packages correctly. It does
+**not** prove the image boots.
+
+Neither available emulator boots this firmware to a meaningful
+milestone, so there is deliberately no emulator pass in CI:
+
+- Espressif QEMU (`esp32s3`) models CPU/flash/UART/timers/crypto but not
+  WiFi, BLE, USB, general-purpose SPI, or I2C. Our setup probes the
+  SX1262 over SPI and the OLED over I2C; radio init fails and setup
+  halts. A green run would only prove the bootloader starts.
+- Wokwi simulates ESP32-S3 with WiFi/SPI/I2C and runs in CI, but has no
+  SX1262 part (a custom chip would have to be written and maintained),
+  does not simulate BLE, OTA is not meaningfully testable there, and CI
+  needs a `WOKWI_CLI_TOKEN` account secret.
+
+Boot proof is therefore: (1) the on-device canary required before a
+full release (above), and (2) ESP-IDF rollback with mark-valid after
+60 s of healthy loop, so a bad auto-applied image returns to the
+previous slot instead of bricking the node.

@@ -1,0 +1,47 @@
+name: Adaptive CI (tests + heltec_v4 image gate)
+
+# What this proves: native logic tests pass, all three heltec_v4
+# companion variants build, and each app image is well-formed,
+# versioned as FIRMWARE_VERSION, and fits the OTA slot.
+# What this does NOT prove: that the image boots on hardware.
+# Espressif QEMU (esp32s3) does not emulate WiFi/BLE/USB/GP-SPI/I2C,
+# so the SX1262 radio_init fails and setup halts; Wokwi simulates
+# ESP32-S3 + WiFi but has no SX1262 part and no BLE, and CI needs a
+# WOKWI_CLI_TOKEN secret. Neither boots this firmware to a meaningful
+# milestone, so boot proof is the on-device canary required by
+# tools/firmware_release.py before a full release, plus ESP-IDF
+# rollback (image pending-verify until 60 s healthy loop).
+
+on:
+  push:
+    branches:
+      - adaptive-v1.19
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  adaptive-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Build Environment
+        uses: ./.github/actions/setup-build-environment
+
+      - name: Native unit tests
+        run: pio test -e native
+
+      - name: Build heltec_v4 companion variants
+        run: |
+          pio run -e heltec_v4_companion_radio_ble
+          pio run -e heltec_v4_companion_radio_wifi
+          pio run -e heltec_v4_companion_radio_usb
+
+      - name: Image / partition sanity
+        run: |
+          VERSION=$(grep -o 'v[0-9][^"]*' examples/companion_radio/MyMesh.h | head -1)
+          echo "version $VERSION"
+          python3 tools/check_firmware_image.py .pio/build/heltec_v4_companion_radio_ble/firmware.bin --version "$VERSION" --variant heltec_v4_ble
+          python3 tools/check_firmware_image.py .pio/build/heltec_v4_companion_radio_wifi/firmware.bin --version "$VERSION" --variant heltec_v4_wifi
+          python3 tools/check_firmware_image.py .pio/build/heltec_v4_companion_radio_usb/firmware.bin --version "$VERSION" --variant heltec_v4_usb

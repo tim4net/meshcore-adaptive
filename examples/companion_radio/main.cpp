@@ -538,6 +538,7 @@ void loop() {
   }
 
 #ifdef ENABLE_WIFI_INTERFACE
+  the_mesh.maybeAutoUpdateCheck();
 #ifdef WIFI_POWER_GATE
   wifiGateLoop();
   // Reconnect only while the power gate holds WiFi active; a gated-off

@@ -11,7 +11,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "v1.19.0-adaptive.3"
+#define FIRMWARE_VERSION "v1.19.0-adaptive.4"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
@@ -100,6 +100,7 @@ public:
   void setBLEPin(uint32_t active_pin);
 
   void loop();
+  void maybeAutoUpdateCheck();  // docked WiFi-up auto-check (opt-in prefs)
   void handleCmdFrame(size_t len);
 
   void enterCLIRescue() override;
@@ -275,6 +276,10 @@ private:
   // persisted, so a reboot or battery swap cannot restart a beacon).
   adaptive_extras::SosBeacon _sos;
   unsigned long _next_advert_ms = 0;  // opt-in advert heartbeat schedule
+  bool _update_wifi_was_connected = false;
+  unsigned long _update_last_check_ms = 0;
+  unsigned long _loop_start_ms = 0;
+  bool _image_marked_valid = false;
   bool armSos();        // validates private quick channel; false = refused
   void sendSosBeacon();
   unsigned long _last_adaptive_send_ms = 0;

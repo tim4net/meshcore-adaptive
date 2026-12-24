@@ -119,6 +119,27 @@ inline size_t canonicalPayload(const Manifest& m, char* out, size_t out_size) {
   return n;
 }
 
+// Default manifest location: the latest GitHub release of
+// tim4net/meshcore-adaptive, per build variant so a BLE node can never
+// fetch a WiFi/USB image. releases/latest/download redirects to the
+// newest non-prerelease release asset of that name.
+inline bool defaultManifestUrl(const char* variant, char* out, size_t out_size) {
+  if (!variant || !variant[0] || !out || out_size == 0) return false;
+  for (const char* p = variant; *p; p++) {
+    bool ok = (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_';
+    if (!ok) return false;
+  }
+  const char* prefix =
+      "https://github.com/tim4net/meshcore-adaptive/releases/latest/download/manifest-";
+  const char* suffix = ".txt";
+  size_t need = strlen(prefix) + strlen(variant) + strlen(suffix) + 1;
+  if (need > out_size) return false;
+  strcpy(out, prefix);
+  strcat(out, variant);
+  strcat(out, suffix);
+  return true;
+}
+
 // Compare dotted numeric versions, ignoring a leading v and any suffix after
 // the last numeric component except a trailing .N / -adaptive.N build number.
 // "v1.19.0" < "v1.19.0-adaptive.1" < "v1.19.0-adaptive.2" < "v1.20.0".

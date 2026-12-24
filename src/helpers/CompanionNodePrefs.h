@@ -68,8 +68,10 @@ public:
   uint32_t muted_channel_mask_lo = 0;  // slots 0-31: no device notify / app push tickle
   uint32_t muted_channel_mask_hi = 0;  // slots 32-63
   uint16_t advert_interval_mins = 0;   // opt-in zero-hop advert heartbeat, 0=off
-  char update_url[129] = {0};          // signed firmware manifest URL (LAN)
+  char update_url[129] = {0};          // signed manifest URL override; empty = GitHub latest for this variant
   char update_pubkey_hex[65] = {0};    // Ed25519 update signing public key
+  uint8_t update_auto_check = 1;       // docked (WiFi up) manifest check, flag availability
+  uint8_t update_auto_apply = 0;       // auto-apply a verified newer release when docked
   float adc_multiplier = 0;   // battery ADC multiplier, 0 = board default
 #if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
   #ifndef WIFI_SSID
@@ -271,6 +273,8 @@ private:
       def("adv_int_m", _parent->advert_interval_mins);
       def("upd_url", _parent->update_url, sizeof(_parent->update_url));
       def("upd_pk", _parent->update_pubkey_hex, sizeof(_parent->update_pubkey_hex));
+      def("upd_ac", _parent->update_auto_check);
+      def("upd_aa", _parent->update_auto_apply);
       def("adc_mult", _parent->adc_multiplier);
     }
   public:

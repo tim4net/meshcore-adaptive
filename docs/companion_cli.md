@@ -629,11 +629,14 @@ Forcing full refresh helps revives the screen when some tearing appears (under c
 
 ### Firmware update (ESP32, signed, WiFi)
 
-Explicit CLI trigger only; never automatic and never accepted from a
-mesh/channel message. See docs/adaptive/FIRMWARE-UPDATE.md.
+Default source is the latest GitHub release (per-variant manifest);
+docked auto-check flags availability, auto-apply installs when enabled.
+Never accepted from a mesh/channel message.
+See docs/adaptive/FIRMWARE-UPDATE.md.
 
-- `get update` — version, OTA slots, config state
-- `set update.url <manifest-url>`
+- `get update` — version, OTA slots, auto flags, availability
+- `get update.url` / `set update.url <manifest-url|default>`
+- `set update.auto_check 0|1` / `set update.auto_apply 0|1`
 - `set update.pubkey <64-hex Ed25519 public key>`
 - `update check` — fetch + verify signed manifest, report availability
 - `update apply` / `update apply force` — download, hash-verify, write

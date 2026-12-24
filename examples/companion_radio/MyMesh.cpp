@@ -10,6 +10,39 @@
 #endif
 #include <Mesh.h>
 
+#if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE)
+// Effective update config: explicit update.url override, else the
+// per-variant latest-GitHub-release manifest for this build.
+static void buildUpdateCfg(NodePrefs& prefs, fwupdate_esp32::Config& cfg,
+                           char* url_buf, size_t url_buf_size) {
+  cfg.url_is_default = false;
+  if (prefs.update_url[0]) {
+    cfg.manifest_url = prefs.update_url;
+  } else {
+#ifdef UPDATE_VARIANT
+    if (fwupdate::defaultManifestUrl(UPDATE_VARIANT, url_buf, url_buf_size)) {
+      cfg.manifest_url = url_buf;
+      cfg.url_is_default = true;
+    } else
+#endif
+    {
+      cfg.manifest_url = "";
+    }
+  }
+  cfg.pubkey_hex = prefs.update_pubkey_hex;
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
+  cfg.wifi_ssid = prefs.getWifiSSID();
+  cfg.wifi_pwd = prefs.wifi_pwd;
+#else
+  cfg.wifi_ssid = "";
+  cfg.wifi_pwd = "";
+#endif
+  cfg.current_version = FIRMWARE_VERSION;
+  cfg.auto_check = prefs.update_auto_check != 0;
+  cfg.auto_apply = prefs.update_auto_apply != 0;
+}
+#endif
+
 #define CMD_APP_START                 1
 #define CMD_SEND_TXT_MSG              2
 #define CMD_SEND_CHANNEL_TXT_MSG      3
@@ -2380,13 +2413,27 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
 
 #if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE)
-  // Signed firmware update over WiFi. Explicit CLI trigger only: never
-  // timer-driven, never accepted from a mesh/channel message (any channel
-  // key holder must not be able to push firmware to crew nodes).
+  // Signed firmware update over WiFi. CLI trigger plus opt-in docked
+  // auto-check/auto-apply; never accepted from a mesh/channel message
+  // (any channel key holder must not push firmware to crew nodes).
   if (memcmp(command, "set update.url ", 15) == 0) {
-    StrHelper::strncpy(_prefs.update_url, &command[15], sizeof(_prefs.update_url));
-    savePrefs();
-    sprintf(reply, "> update.url is now %s", _prefs.update_url);
+    const char* v = &command[15];
+    if (strcmp(v, "default") == 0 || strcmp(v, "-") == 0) {
+      _prefs.update_url[0] = 0;
+      savePrefs();
+      strcpy(reply, "> update.url default (github latest)");
+    } else {
+      StrHelper::strncpy(_prefs.update_url, v, sizeof(_prefs.update_url));
+      savePrefs();
+      sprintf(reply, "> update.url is now %s", _prefs.update_url);
+    }
+    return true;
+  }
+  if (strcmp(command, "get update.url") == 0) {
+    char url_buf[160];
+    fwupdate_esp32::Config cfg;
+    buildUpdateCfg(_prefs, cfg, url_buf, sizeof(url_buf));
+    sprintf(reply, "> update.url %s", cfg.manifest_url[0] ? cfg.manifest_url : "(unset)");
     return true;
   }
   if (memcmp(command, "set update.pubkey ", 18) == 0) {
@@ -2400,20 +2447,29 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     }
     return true;
   }
+  if (memcmp(command, "set update.auto_check ", 22) == 0 ||
+      memcmp(command, "set update.auto_apply ", 22) == 0) {
+    bool is_check = memcmp(command, "set update.auto_check ", 22) == 0;
+    int v = atoi(&command[22]);
+    if (v != 0 && v != 1) {
+      strcpy(reply, "Error: value must be 0 or 1");
+    } else if (is_check) {
+      _prefs.update_auto_check = (uint8_t)v;
+      savePrefs();
+      sprintf(reply, "> update.auto_check %d", v);
+    } else {
+      _prefs.update_auto_apply = (uint8_t)v;
+      savePrefs();
+      sprintf(reply, "> update.auto_apply %d", v);
+    }
+    return true;
+  }
   if (strcmp(command, "get update") == 0 || strcmp(command, "update check") == 0 ||
       strcmp(command, "update apply") == 0 || strcmp(command, "update apply force") == 0 ||
       strcmp(command, "update rollback") == 0) {
+    char url_buf[160];
     fwupdate_esp32::Config cfg;
-    cfg.manifest_url = _prefs.update_url;
-    cfg.pubkey_hex = _prefs.update_pubkey_hex;
-#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
-    cfg.wifi_ssid = _prefs.getWifiSSID();
-    cfg.wifi_pwd = _prefs.wifi_pwd;
-#else
-    cfg.wifi_ssid = "";
-    cfg.wifi_pwd = "";
-#endif
-    cfg.current_version = FIRMWARE_VERSION;
+    buildUpdateCfg(_prefs, cfg, url_buf, sizeof(url_buf));
     // reply buffer is 160 bytes in the CLI path; updater writes bounded.
     if (strcmp(command, "get update") == 0) {
       fwupdate_esp32::status(cfg, reply, 160);
@@ -2990,8 +3046,46 @@ void MyMesh::checkSerialInterface() {
   }
 }
 
+
+void MyMesh::maybeAutoUpdateCheck() {
+#if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE) && defined(ENABLE_WIFI_INTERFACE)
+  // Docked auto-check: fires on WiFi-connect transition (power gate up
+  // on BLE builds, boot WiFi on WiFi builds) and every 6 h while WiFi
+  // stays up. Background task; flags availability in get update, and
+  // applies only when update.auto_apply is enabled.
+  bool connected = WiFi.status() == WL_CONNECTED;
+  unsigned long now = millis();
+  bool due = connected && (!_update_wifi_was_connected ||
+             _update_last_check_ms == 0 ||
+             now - _update_last_check_ms > 6UL * 60UL * 60UL * 1000UL);
+  _update_wifi_was_connected = connected;
+  if (!due || !_prefs.update_auto_check || !_prefs.update_pubkey_hex[0]) return;
+  if (fwupdate_esp32::busy()) return;
+  _update_last_check_ms = now;
+  char url_buf[160];
+  fwupdate_esp32::Config cfg;
+  buildUpdateCfg(_prefs, cfg, url_buf, sizeof(url_buf));
+  fwupdate_esp32::spawnAutoCheck(cfg);
+#endif
+}
+
 void MyMesh::loop() {
   BaseChatMesh::loop();
+
+#if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE)
+  // Rollback safety: a freshly updated image stays pending-verify
+  // until it has run the mesh loop healthily for 60 s. A crash-looping
+  // image never reaches this and the bootloader rolls back to the
+  // previous slot on reset (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE).
+  if (!_image_marked_valid) {
+    unsigned long now_ms = millis();
+    if (_loop_start_ms == 0) _loop_start_ms = now_ms;
+    if (now_ms - _loop_start_ms > 60000UL) {
+      fwupdate_esp32::markRunningImageValid();
+      _image_marked_valid = true;
+    }
+  }
+#endif
 
   for (auto& slot : _pending_echo) {
     if (slot.active && millisHasNowPassed(slot.deadline_ms)) {

@@ -65,6 +65,17 @@ TEST(Hex, Decode) {
   EXPECT_FALSE(hexDecode("deadbeeg", out, 4));
 }
 
+TEST(DefaultUrl, PerVariantGithubLatest) {
+  char buf[160];
+  ASSERT_TRUE(defaultManifestUrl("heltec_v4_ble", buf, sizeof(buf)));
+  EXPECT_STREQ("https://github.com/tim4net/meshcore-adaptive/releases/latest/download/manifest-heltec_v4_ble.txt", buf);
+  ASSERT_TRUE(defaultManifestUrl("heltec_v4_wifi", buf, sizeof(buf)));
+  EXPECT_TRUE(strstr(buf, "manifest-heltec_v4_wifi.txt") != nullptr);
+  EXPECT_FALSE(defaultManifestUrl("", buf, sizeof(buf)));
+  EXPECT_FALSE(defaultManifestUrl("bad/variant", buf, sizeof(buf)));
+  EXPECT_FALSE(defaultManifestUrl("heltec_v4_ble", buf, 16));
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
