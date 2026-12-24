@@ -46,6 +46,7 @@ struct HttpGet {
   HTTPClient http;
   bool begin(const char* url, int timeout_ms) {
     http.setTimeout(timeout_ms);
+    http.setConnectTimeout(timeout_ms);
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent("meshcore-adaptive-updater");
     if (strncmp(url, "https://", 8) == 0) {
@@ -315,7 +316,7 @@ void spawnAutoCheck(const Config& cfg) {
     }
     delete a;
     vTaskDelete(nullptr);
-  }, "fwupd_auto", 8192, args, 1, nullptr);
+  }, "fwupd_auto", 16384, args, 1, nullptr);
   if (ok != pdPASS) delete args;
 }
 
