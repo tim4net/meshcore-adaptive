@@ -8,8 +8,14 @@
 
 bool HeltecV4Board::isExternalPowered() {
 #ifdef HELTEC_V4_USB_HOST_SENSE
-  // HWCDC tracks USB Serial/JTAG SOF frames from an enumerating host.
-  return HWCDC::isConnected();
+  // SOF frames from an enumerating host mean external power, whether
+  // or not anything has the CDC port open. HWCDC::isConnected() is
+  // stricter: it only turns true once the host reads TX data or sends
+  // RX data, so after an OTA software reboot (host still enumerated,
+  // nobody reading the port) it stayed false and the WiFi power gate
+  // never restarted WiFi until a hardware reset forced the host to
+  // re-enumerate and touch the port. isPlugged() is the SOF sense.
+  return HWCDC::isPlugged();
 #else
   return false;
 #endif

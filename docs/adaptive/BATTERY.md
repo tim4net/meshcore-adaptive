@@ -34,8 +34,12 @@ claim.
   CLI prefs edits apply live, no reboot. BLE runs throughout, and a
   desktop client can hold the TCP interface while a phone holds BLE.
   External-power sense is board-specific: on Heltec V4 there is no
-  VBUS/charger GPIO, so it is a USB host enumerating the native USB
-  Serial/JTAG — a computer/dock counts, a dumb wall charger or
+  VBUS/charger GPIO, so it is USB SOF frames from a host enumerating
+  the native USB Serial/JTAG (`HWCDC::isPlugged()`, not
+  `isConnected()`: the latter needs the host to read/write the CDC
+  port, which nobody does after an OTA software reboot, so WiFi
+  stayed off until a hardware reset — fixed adaptive.22). A
+  computer/dock counts, a dumb wall charger or
   charge-only cable does not and cannot be detected. WiFi-only builds
   are not gated (headless docked nodes keep always-on WiFi). Only run
   the TCP companion on a trusted LAN; never port-forward it.
