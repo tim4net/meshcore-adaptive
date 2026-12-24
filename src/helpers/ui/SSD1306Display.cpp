@@ -55,6 +55,12 @@ void SSD1306Display::turnOff() {
   }
 }
 
+void SSD1306Display::setBrightness(uint8_t level) {
+  // SSD1306 contrast register; Adafruit begin() leaves it at 0x7F.
+  display.ssd1306_command(0x81);
+  display.ssd1306_command(level);
+}
+
 void SSD1306Display::clear() {
   display.clearDisplay();
   display.display();

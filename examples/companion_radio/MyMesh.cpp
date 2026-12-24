@@ -2793,6 +2793,28 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     sprintf(reply, "> now %d seconds", _prefs.ui_auto_off_delay);
     return true;
   }
+  if (memcmp(command, "set display.plugged_on", 22) == 0 ||
+      memcmp(command, "set ui.plugged_on", 17) == 0) {
+    const char* v = strrchr(command, ' ');
+    _prefs.ui_plugged_on = (v && atoi(v + 1)) ? 1 : 0;
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_plugged_on);
+    return true;
+  }
+  if (memcmp(command, "set boot.name", 13) == 0) {
+    const char* v = command[13] == ' ' ? command + 14 : "";
+    StrHelper::strzcpy(_prefs.ui_boot_name, v, sizeof(_prefs.ui_boot_name));
+    savePrefs();
+    sprintf(reply, "> boot.name %s", _prefs.ui_boot_name[0] ? _prefs.ui_boot_name : "(generic)");
+    return true;
+  }
+  if (memcmp(command, "set boot.taglines", 17) == 0) {
+    const char* v = command[17] == ' ' ? command + 18 : "";
+    StrHelper::strzcpy(_prefs.ui_boot_taglines, v, sizeof(_prefs.ui_boot_taglines));
+    savePrefs();
+    strcpy(reply, "OK");
+    return true;
+  }
   if (memcmp(command, "set ui.backlight_delay", 22) == 0) {
     _prefs.ui_backlight_delay = atoi(&command[22]);
     savePrefs();
@@ -2858,6 +2880,19 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
   if (memcmp(command, "get ui.auto_off_delay", 21) == 0) {
     sprintf(reply, "> %d seconds", _prefs.ui_auto_off_delay);
+    return true;
+  }
+  if (strcmp(command, "get display.plugged_on") == 0 ||
+      strcmp(command, "get ui.plugged_on") == 0) {
+    sprintf(reply, "> %d", _prefs.ui_plugged_on);
+    return true;
+  }
+  if (strcmp(command, "get boot.name") == 0) {
+    sprintf(reply, "> %s", _prefs.ui_boot_name[0] ? _prefs.ui_boot_name : "(generic)");
+    return true;
+  }
+  if (strcmp(command, "get boot.taglines") == 0) {
+    sprintf(reply, "> %s", _prefs.ui_boot_taglines);
     return true;
   }
   if (memcmp(command, "get ui.backlight_delay", 22) == 0) {

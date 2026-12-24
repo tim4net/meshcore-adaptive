@@ -176,6 +176,9 @@ public:
   uint8_t ui_auto_off_blank = 0;
 #endif
   uint8_t ui_auto_off_keep_msgs = 1;
+  uint8_t ui_plugged_on = 1;  // keep screen on while external power present
+  char ui_boot_name[24] = {};       // empty = generic stock splash
+  char ui_boot_taglines[128] = {};  // pipe-separated, set at provisioning
   uint8_t ui_max_partial = EINK_MAX_PARTIAL_REFRESH;
   uint8_t ui_nd_name = 1;
 #ifdef PIN_GPS_SWITCH
@@ -380,6 +383,9 @@ private:
     def("max_partial", _parent->ui_max_partial);
   	def("off_blank", _parent->ui_auto_off_blank);
   	def("off_keep_msgs", _parent->ui_auto_off_keep_msgs);
+  	def("plug_on", _parent->ui_plugged_on);
+  	def("boot_nm", _parent->ui_boot_name, sizeof(_parent->ui_boot_name));
+  	def("boot_tl", _parent->ui_boot_taglines, sizeof(_parent->ui_boot_taglines));
     def("nd_name", _parent->ui_nd_name);
     def("gps_act", _parent->ui_gps_action);
     }

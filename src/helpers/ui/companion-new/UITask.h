@@ -22,6 +22,7 @@
 
 #include <helpers/ui/AbstractUITask.h>
 #include <helpers/CompanionNodePrefs.h>
+#include <helpers/AdaptiveExtras.h>
 
 #ifdef UI_NO_DISCOVER_SCREEN
   #error "UI_NO_DISCOVER_SCREEN is obsolete - use -D UI_DISCOVER_SCREEN=0 instead"
@@ -59,6 +60,8 @@ class UITask : public AbstractUITask {
   GenericVibration vibration;
 #endif
   unsigned long _next_refresh, _auto_off;
+  adaptive_extras::DisplayKeepOnPlugged _plugged_display;
+  bool _display_dimmed = false;
   NodePrefs* _node_prefs;
   char _alert[80];
   unsigned long _alert_expiry;

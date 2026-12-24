@@ -338,4 +338,83 @@ inline int wifiJoinOrder(const char* const saved_ssids[], int saved_count,
   return m;
 }
 
+// ---- Display keep-on while plugged in --------------------------------------
+// While external power is present (board sense: on Heltec V4 a USB host
+// enumerating, NOT a dumb wall charger -- no VBUS/charge-current sense
+// exists on that board, so input wattage is not measurable) and the
+// keep-on pref is set, auto-off is suppressed, so the screen stays on
+// and the normal timeout counts from unplug. Plugging
+// in wakes a dark screen once (transition only, so a later manual off
+// is not fought). On battery, or with the pref off, the existing
+// timeout applies unchanged. Idle-while-plugged is reported so the
+// caller can dim the OLED against burn-in instead of turning it off.
+class DisplayKeepOnPlugged {
+public:
+  struct Result {
+    bool wake = false;      // turn display on (plug-in transition)
+    bool turn_off = false;  // auto-off deadline reached
+    bool dim = false;       // plugged, kept on, idle past the timeout
+    uint32_t deadline = 0;  // new auto-off deadline (ms)
+  };
+
+  Result update(uint32_t now_ms, uint32_t deadline_ms, uint32_t delay_secs,
+                bool external_power, bool keep_on, bool display_on) {
+    Result r;
+    r.deadline = deadline_ms;
+    bool keeping = external_power && keep_on;
+    if (delay_secs == 0) {  // always-on already; nothing to do
+      _was_keeping = keeping;
+      return r;
+    }
+    uint32_t delay_ms = delay_secs * 1000u;
+    if (keeping) {
+      if (!_was_keeping && !display_on) r.wake = true;
+      // Deadline stays at last-activity + delay (caller extends it on
+      // keypress/message); past it, dim instead of turning off.
+      r.dim = display_on && (int32_t)(now_ms - deadline_ms) > 0;
+    } else {
+      if (_was_keeping) {
+        // Just unplugged (or pref turned off): full timeout from now,
+        // never an instant off from a stale deadline.
+        r.deadline = now_ms + delay_ms;
+      }
+      r.turn_off = display_on && (int32_t)(now_ms - r.deadline) > 0;
+    }
+    _was_keeping = keeping;
+    return r;
+  }
+
+private:
+  bool _was_keeping = false;
+};
+
+// ---- Boot splash branding ---------------------------------------------------
+// Branding is per-unit prefs, never hardcoded crew identity in the
+// public firmware: boot name empty = stock generic splash. Taglines
+// are a pipe-separated pref string set at provisioning; empty = none.
+// Returns tagline count; copies the index-th (wrapping) into out.
+inline int bootTaglineCount(const char* lines) {
+  if (!lines || !lines[0]) return 0;
+  int n = 1;
+  for (const char* p = lines; *p; p++) if (*p == '|') n++;
+  return n;
+}
+inline bool bootTaglineAt(const char* lines, int index, char* out,
+                          int out_size) {
+  int n = bootTaglineCount(lines);
+  if (n == 0 || !out || out_size < 2) return false;
+  int want = ((index % n) + n) % n;
+  const char* p = lines;
+  for (int i = 0; i < want; i++) {
+    while (*p && *p != '|') p++;
+    if (*p == '|') p++;
+  }
+  int len = 0;
+  while (p[len] && p[len] != '|') len++;
+  if (len >= out_size) len = out_size - 1;
+  memcpy(out, p, len);
+  out[len] = 0;
+  return len > 0;
+}
+
 }  // namespace adaptive_extras

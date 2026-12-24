@@ -310,6 +310,87 @@ TEST(WifiJoinOrder, RssiTieBreaksBySlotOrder) {
 }
 
 
+TEST(DisplayKeepOnPlugged, PluggedStaysOnPastTimeoutAndDims) {
+  DisplayKeepOnPlugged d;
+  // deadline 15000 (15s delay), plugged, pref on, display on
+  auto r = d.update(10000, 15000, 15, true, true, true);
+  EXPECT_FALSE(r.turn_off);
+  EXPECT_FALSE(r.dim);
+  r = d.update(60000, 15000, 15, true, true, true);  // way past timeout
+  EXPECT_FALSE(r.turn_off);  // stays on while plugged
+  EXPECT_TRUE(r.dim);        // idle: dim against burn-in
+  EXPECT_EQ(15000u, r.deadline);
+}
+
+TEST(DisplayKeepOnPlugged, BatteryTimeoutUnchanged) {
+  DisplayKeepOnPlugged d;
+  auto r = d.update(10000, 15000, 15, false, true, true);
+  EXPECT_FALSE(r.turn_off);
+  r = d.update(15001, 15000, 15, false, true, true);
+  EXPECT_TRUE(r.turn_off);
+  EXPECT_FALSE(r.dim);
+}
+
+TEST(DisplayKeepOnPlugged, PrefOffWhilePluggedTimesOut) {
+  DisplayKeepOnPlugged d;
+  auto r = d.update(60000, 15000, 15, true, false, true);
+  EXPECT_TRUE(r.turn_off);
+}
+
+TEST(DisplayKeepOnPlugged, PlugInWakesOnceUnplugGetsFullTimeout) {
+  DisplayKeepOnPlugged d;
+  auto r = d.update(20000, 15000, 15, false, true, false);  // dark on battery
+  EXPECT_FALSE(r.wake);
+  r = d.update(21000, 15000, 15, true, true, false);  // plug in: wake
+  EXPECT_TRUE(r.wake);
+  r = d.update(22000, 36000, 15, true, true, false);  // still plugged, off again
+  EXPECT_FALSE(r.wake);  // transition only, do not fight manual off
+  r = d.update(30000, 36000, 15, true, true, true);
+  EXPECT_FALSE(r.turn_off);
+  r = d.update(31000, 36000, 15, false, true, true);  // unplug
+  EXPECT_FALSE(r.turn_off);
+  EXPECT_EQ(46000u, r.deadline);  // full 15s from unplug
+  r = d.update(46001, r.deadline, 15, false, true, true);
+  EXPECT_TRUE(r.turn_off);
+}
+
+TEST(DisplayKeepOnPlugged, PrefTurnedOffWhilePluggedGetsFullTimeout) {
+  DisplayKeepOnPlugged d;
+  d.update(60000, 15000, 15, true, true, true);
+  auto r = d.update(61000, 15000, 15, true, false, true);
+  EXPECT_FALSE(r.turn_off);  // no instant off from stale deadline
+  EXPECT_EQ(76000u, r.deadline);
+}
+
+TEST(DisplayKeepOnPlugged, ZeroDelayAlwaysOnUntouched) {
+  DisplayKeepOnPlugged d;
+  auto r = d.update(999999, 0, 0, false, true, true);
+  EXPECT_FALSE(r.turn_off);
+  EXPECT_FALSE(r.dim);
+  EXPECT_FALSE(r.wake);
+}
+
+TEST(BootTaglines, PipeSeparatedRotation) {
+  const char* lines = "One.|Two here.|Three!";
+  char out[28];
+  EXPECT_EQ(3, bootTaglineCount(lines));
+  ASSERT_TRUE(bootTaglineAt(lines, 0, out, sizeof(out)));
+  EXPECT_STREQ("One.", out);
+  ASSERT_TRUE(bootTaglineAt(lines, 1, out, sizeof(out)));
+  EXPECT_STREQ("Two here.", out);
+  ASSERT_TRUE(bootTaglineAt(lines, 4, out, sizeof(out)));  // wraps
+  EXPECT_STREQ("Two here.", out);
+  ASSERT_TRUE(bootTaglineAt(lines, -1, out, sizeof(out)));
+  EXPECT_STREQ("Three!", out);
+}
+
+TEST(BootTaglines, EmptyMeansNone) {
+  char out[28];
+  EXPECT_EQ(0, bootTaglineCount(""));
+  EXPECT_EQ(0, bootTaglineCount(nullptr));
+  EXPECT_FALSE(bootTaglineAt("", 0, out, sizeof(out)));
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

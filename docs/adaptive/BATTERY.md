@@ -85,7 +85,18 @@ set adaptive.floor 2
 set adaptive.margin 12
 set adaptive.hybrid off        (until drive-tested)
 set ui.auto_off_delay 15
+set display.plugged_on 1     (default; screen stays on while plugged)
 ```
+
+Screen-on while plugged (`display.plugged_on`, default on): auto-off
+is suppressed while external power is present, plug-in wakes the
+screen, and the timeout counts from unplug. Idle past the timeout
+while plugged dims the OLED to contrast 0x10 against burn-in (key or
+message restores 0x7F); dimming reduces but does not eliminate
+burn-in on a permanently docked unit -- set `display.plugged_on 0`
+there. On Heltec V4 external power means a USB host enumerating:
+there is no VBUS/charge-current sense, input wattage is not
+measurable, and a dumb wall charger reads as battery.
 
 Keep RX boosted gain on (about 0.7 mA for about 2 dB sensitivity),
 GPS off, WiFi off on BLE units, and client-repeat/repeat off

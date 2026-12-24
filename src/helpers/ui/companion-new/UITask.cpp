@@ -38,20 +38,31 @@
 
 #include "icons.h"
 
+// Radio-waves motif for branded splash (44x15 XBM, LSB first).
+static const uint8_t boot_waves[] = {
+  0x00, 0x60, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x03, 0x00,
+  0x00, 0x0c, 0x01, 0x10, 0x06, 0x00, 0x00, 0xc4, 0x00, 0x60, 0x04, 0x00,
+  0x00, 0x66, 0x04, 0xc4, 0x0c, 0x00, 0x00, 0x22, 0x06, 0x8c, 0x08, 0x00,
+  0x00, 0x33, 0xe3, 0x98, 0x19, 0x00, 0x00, 0x33, 0xf3, 0x99, 0x19, 0x00,
+  0x00, 0x33, 0xe3, 0x98, 0x19, 0x00, 0x00, 0x22, 0x06, 0x8c, 0x08, 0x00,
+  0x00, 0x66, 0x04, 0xc4, 0x0c, 0x00, 0x00, 0xc4, 0x00, 0x60, 0x04, 0x00,
+  0x00, 0x0c, 0x01, 0x10, 0x06, 0x00, 0x00, 0x18, 0x00, 0x00, 0x03, 0x00,
+  0x00, 0x60, 0x00, 0xc0, 0x00, 0x00,
+};
+
 class SplashScreen : public UIScreen {
   UITask* _task;
+  NodePrefs* _prefs;
   unsigned long dismiss_after;
-  char _version_info[12];
+  char _version_info[24];
   const char* _build_date;
 
 public:
-  SplashScreen(UITask* task, const char* ver, const char* build_date) : _task(task) {
-    // strip off dash and commit hash by changing dash to null terminator
-    // e.g: v1.2.3-abcdef -> v1.2.3
-    const char *dash = strchr(ver, '-');
-
-    int len = dash ? dash - ver : strlen(ver);
-    if (len >= sizeof(_version_info)) len = sizeof(_version_info) - 1;
+  SplashScreen(UITask* task, NodePrefs* prefs, const char* ver, const char* build_date)
+      : _task(task), _prefs(prefs) {
+    // Full version (v1.19.0-adaptive.18 fits at text size 1).
+    int len = strlen(ver);
+    if (len >= (int)sizeof(_version_info)) len = sizeof(_version_info) - 1;
     memcpy(_version_info, ver, len);
     _version_info[len] = 0;
 
@@ -61,12 +72,35 @@ public:
   }
 
   int render(DisplayDriver& display) override {
-    // meshcore logo
+    if (_prefs && _prefs->ui_boot_name[0]) {
+      // Branded splash: branding/taglines are per-unit prefs set at
+      // provisioning, so the public firmware stays generic and the
+      // branding survives auto-update.
+      display.setColor(UIColor::primary_txt);
+      display.drawXbm((display.width() - 44) / 2, 0, boot_waves, 44, 15);
+      display.setTextSize(2);
+      display.drawTextCentered(display.width() / 2, 17, _prefs->ui_boot_name);
+      display.setTextSize(1);
+      if (_prefs->node_name[0]) {
+        display.drawTextCentered(display.width() / 2, 35, _prefs->node_name);
+      }
+      char tagline[28];
+      // Rotate taglines once a second across the splash.
+      int idx = (int)(millis() / 1000);
+      if (adaptive_extras::bootTaglineAt(_prefs->ui_boot_taglines, idx,
+                                         tagline, sizeof(tagline))) {
+        display.drawTextCentered(display.width() / 2, 45, tagline);
+      }
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextCentered(display.width() / 2, 55, _version_info);
+      return 1000;
+    }
+
+    // Generic stock splash
     display.setColor(UIColor::corp_blue);
     int logoWidth = 128;
     display.drawXbm((display.width() - logoWidth) / 2, 3, meshcore_logo, logoWidth, 13);
 
-    // meshcore website
     const char* website = "https://meshcore.io";
     display.setColor(UIColor::primary_txt);
     display.setTextSize(1);
@@ -74,7 +108,6 @@ public:
     display.setCursor((display.width() - websiteWidth) / 2, 22);
     display.print(website);
 
-    // version info
     display.setColor(UIColor::primary_txt);
     display.setTextSize(1);
     display.drawTextCentered(display.width()/2, 35, _version_info);
@@ -1058,7 +1091,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   ui_started_at = millis();
   _alert_expiry = 0;
 
-  splash = new SplashScreen(this, ver, build_date);
+  splash = new SplashScreen(this, node_prefs, ver, build_date);
   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
   setCurrScreen(splash);
@@ -1395,20 +1428,34 @@ void UITask::loop() {
       }
       _display->endFrame();
     }
-    if (_node_prefs->ui_auto_off_delay > 0) {
-#ifdef KEEP_DISPLAY_ON_USB
-      // Opt-in: refresh the auto-off deadline while externally powered, so the
-      // timer counts from the moment external power is removed. Off by default
-      // because OLED panels burn in quickly; only enable for LCD targets or
-      // where the display is replaceable.
-      if (board.isExternalPowered()) {
-        _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
+    if (_node_prefs->ui_auto_off_delay > 0 && _display != NULL) {
+      // Keep screen on while external power present (pref
+      // display.plugged_on, default on). External power is board sense:
+      // Heltec V4 = USB host enumerating; a dumb wall charger is not
+      // detectable (no VBUS sense) and behaves as battery. Idle while
+      // plugged dims the OLED against burn-in; any key/message wake
+      // restores full brightness via checkDisplayOn().
+      auto res = _plugged_display.update(
+          (uint32_t)millis(), (uint32_t)_auto_off,
+          _node_prefs->ui_auto_off_delay, board.isExternalPowered(),
+          _node_prefs->ui_plugged_on != 0, _display->isOn());
+      _auto_off = res.deadline;
+      if (res.wake) {
+        _display->turnOn(_node_prefs->ui_max_partial);
+        _next_refresh = 0;
       }
-#endif
-      if (millis() > _auto_off) {
+      if (res.dim != _display_dimmed) {
+        _display_dimmed = res.dim;
+        _display->setBrightness(res.dim ? 0x10 : 0x7F);
+      }
+      if (res.turn_off) {
+        if (_display_dimmed) {
+          _display_dimmed = false;
+          _display->setBrightness(0x7F);
+        }
         if (_node_prefs->ui_auto_off_blank &&
-              !(_node_prefs->ui_auto_off_keep_msgs 
-                          && curr == msg_preview)) { 
+              !(_node_prefs->ui_auto_off_keep_msgs
+                          && curr == msg_preview)) {
             // don't blank if messages are waiting
             _display->turnOff(true);
         } else {
@@ -1446,6 +1493,10 @@ void UITask::loop() {
 
 char UITask::checkDisplayOn(char c) {
   if (_display != NULL) {
+    if (_display_dimmed) {  // activity: back to full brightness
+      _display_dimmed = false;
+      _display->setBrightness(0x7F);
+    }
     if (!_display->isOn()) {
       _display->turnOn(_node_prefs->ui_max_partial);   // turn display on and consume event
       c = 0;

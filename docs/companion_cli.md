@@ -559,6 +559,35 @@ When screen is not blanked, it is not refreshed any more. To let the user aware 
 
 ---
 
+#### Keep screen on while plugged in
+**Usage:**
+- `set display.plugged_on <state>` (alias `set ui.plugged_on <state>`)
+- `get display.plugged_on`
+
+**Parameters:**
+- `state`: `1` (keep on) or `0` (normal auto-off even when plugged)
+
+**Default:** `1`
+
+**Note:**
+While external power is present, auto-off is suppressed and plugging in wakes a dark screen; the normal `ui.auto_off_delay` timeout counts from unplug. Idle past the timeout while plugged dims the OLED (contrast `0x10` vs `0x7F`) against burn-in; any key press or message restores full brightness. Burn-in is reduced, not eliminated: a screen left plugged and idle for weeks can still age unevenly, so set `0` for permanently docked units.
+
+External power is whatever the board can sense. On Heltec V4 there is no VBUS or charge-current sensing (CN3165 charger, status LED only), so input wattage is not measurable and this triggers only when a USB host (computer/dock) enumerates the device. A dumb wall charger or charge-only cable reads as battery and the screen times out normally.
+
+---
+
+#### Boot splash branding
+**Usage:**
+- `set boot.name <text>` / `get boot.name`
+- `set boot.taglines <line1|line2|...>` / `get boot.taglines`
+
+**Default:** empty (generic stock splash)
+
+**Note:**
+Branding is per-unit prefs, not firmware identity: set at provisioning, it survives auto-update while the public firmware stays generic. With `boot.name` set, the splash shows a radio-waves motif, the boot name, the node name, taglines rotating once a second, and the full firmware version. Clear with `set boot.name` (no value) to return to the generic splash.
+
+---
+
 #### Display backlight timeout
 **Usage:**
 - `set ui.backlight_delay <delay>`

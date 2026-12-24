@@ -30,6 +30,8 @@ public:
   virtual void turnOn(int max_partial) { turnOn(); }
   virtual void turnOff() = 0;
   virtual void turnOff(bool blank) { turnOff(); }
+  // 0..255; default no-op for panels without brightness control.
+  virtual void setBrightness(uint8_t level) { (void)level; }
   virtual void clear() = 0;
   virtual void startFrame(ColorVal bkg = UIColor::window_bkg) = 0;
   virtual void setTextSize(int sz) = 0;
