@@ -14,11 +14,17 @@
 
 namespace fwupdate_esp32 {
 
+struct WifiNetwork {
+  const char* ssid = "";
+  const char* pwd = "";
+};
+
 struct Config {
   const char* manifest_url;   // http(s) URL of the manifest text file
   const char* pubkey_hex;     // 64 hex chars, Ed25519 public key
-  const char* wifi_ssid;      // may be empty if WiFi is already connected
+  const char* wifi_ssid;      // slot 1; may be empty if WiFi is already connected
   const char* wifi_pwd;
+  WifiNetwork wifi_networks[4];  // all saved networks, slot order
   const char* current_version;
   bool auto_check = true;
   bool auto_apply = false;

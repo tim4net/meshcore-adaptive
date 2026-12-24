@@ -126,11 +126,167 @@ void halt() {
 #ifdef ENABLE_WIFI_INTERFACE
   bool wifi_needs_reconnect = false;
   unsigned long last_wifi_reconnect_attempt = 0;
-  char wifi_ssid[33] = WIFI_SSID;   // replaced by stored prefs, if set
+  char wifi_ssid[33] = WIFI_SSID;   // current/last attempted network
   char wifi_pwd[64] = WIFI_PWD;
+  // Multi-SSID snapshot of saved networks (slot 1 = wifi.ssid alias,
+  // with compile-time fallback). Synced from prefs; edits apply live.
+  char wifi_net_ssid[4][33] = {{0}};
+  char wifi_net_pwd[4][64] = {{0}};
   bool wifi_was_connected = false;
   bool wifi_enabled = false;   // configured: pref enabled && effective SSID non-blank
 #endif
+
+
+#if defined(ENABLE_WIFI_INTERFACE) && defined(ESP32)
+#include <helpers/AdaptiveExtras.h>
+// Multi-SSID connection manager (ESP32): scan, join strongest saved
+// network present, bounded 15 s per candidate, then back off instead
+// of thrashing. The power gate (BLE builds) or wifi.enabled (WiFi
+// builds) decides whether WiFi runs at all; this only picks the AP.
+enum class WifiConnState { Idle, Scanning, Connecting, Connected, Backoff };
+static WifiConnState wifi_conn_state = WifiConnState::Idle;
+static int wifi_join_order[4] = {0};
+static int wifi_join_count = 0;
+static int wifi_join_idx = 0;
+static unsigned long wifi_conn_deadline = 0;
+static unsigned long wifi_backoff_until = 0;
+static int wifi_current_slot = -1;
+
+// Pull saved networks/enabled from prefs. Returns true on any change.
+static bool syncWifiPrefs() {
+  bool configured = the_mesh.getNodePrefs()->wifi_enabled &&
+                    the_mesh.getNodePrefs()->hasWifiNetwork();
+  bool changed = configured != wifi_enabled;
+  for (int i = 0; i < 4; i++) {
+    const char* ssid = i == 0 ? the_mesh.getNodePrefs()->getWifiSSID()
+                              : the_mesh.getNodePrefs()->wifiSlotSsid(i);
+    const char* pwd = i == 0 && !the_mesh.getNodePrefs()->wifi_ssid[0]
+                          ? WIFI_PWD : the_mesh.getNodePrefs()->wifiSlotPwd(i);
+    if (strcmp(ssid, wifi_net_ssid[i]) != 0 || strcmp(pwd, wifi_net_pwd[i]) != 0) {
+      changed = true;
+      strncpy(wifi_net_ssid[i], ssid, sizeof(wifi_net_ssid[i]) - 1);
+      wifi_net_ssid[i][sizeof(wifi_net_ssid[i]) - 1] = 0;
+      strncpy(wifi_net_pwd[i], pwd, sizeof(wifi_net_pwd[i]) - 1);
+      wifi_net_pwd[i][sizeof(wifi_net_pwd[i]) - 1] = 0;
+    }
+  }
+  wifi_enabled = configured;
+  return changed;
+}
+
+static void wifiTryNextCandidate() {
+  if (wifi_join_idx >= wifi_join_count) {
+    wifi_conn_state = WifiConnState::Backoff;
+    wifi_backoff_until = millis() + 60000UL;  // no thrash: rescan in 60 s
+    wifi_current_slot = -1;
+    WIFI_DEBUG_PRINTLN("wifi: no saved network joined, backing off 60s");
+    return;
+  }
+  int slot = wifi_join_order[wifi_join_idx++];
+  wifi_current_slot = slot;
+  strncpy(wifi_ssid, wifi_net_ssid[slot], sizeof(wifi_ssid) - 1);
+  wifi_ssid[sizeof(wifi_ssid) - 1] = 0;
+  strncpy(wifi_pwd, wifi_net_pwd[slot], sizeof(wifi_pwd) - 1);
+  wifi_pwd[sizeof(wifi_pwd) - 1] = 0;
+  WIFI_DEBUG_PRINTLN("wifi: joining slot %d ssid %s", slot + 1, wifi_ssid);
+  WiFi.begin(wifi_ssid, wifi_pwd);
+  wifi_conn_state = WifiConnState::Connecting;
+  wifi_conn_deadline = millis() + 15000UL;
+  last_wifi_reconnect_attempt = millis();
+}
+
+static void beginWifiSelection() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);  // manager owns reconnect/selection
+  wifi_join_count = 0;
+  wifi_join_idx = 0;
+  wifi_current_slot = -1;
+  wifi_needs_reconnect = false;
+  if (WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING) {
+    wifi_conn_state = WifiConnState::Scanning;
+    wifi_conn_deadline = millis() + 20000UL;
+  } else {
+    // Scan could not start: fall back to slot order.
+    const char* ssids[4] = {wifi_net_ssid[0], wifi_net_ssid[1],
+                            wifi_net_ssid[2], wifi_net_ssid[3]};
+    wifi_join_count = adaptive_extras::wifiJoinOrder(ssids, 4, nullptr, 0, false, wifi_join_order);
+    wifiTryNextCandidate();
+  }
+}
+
+static void stopWifiConnection() {
+  wifi_conn_state = WifiConnState::Idle;
+  wifi_current_slot = -1;
+  wifi_needs_reconnect = false;
+  WiFi.scanDelete();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+}
+
+// Drive scan/connect/backoff. Call every loop while WiFi should run.
+static void wifiConnectionLoop() {
+  unsigned long now = millis();
+  switch (wifi_conn_state) {
+    case WifiConnState::Idle:
+      break;
+    case WifiConnState::Scanning: {
+      int found = WiFi.scanComplete();
+      if (found == WIFI_SCAN_RUNNING) {
+        if ((long)(now - wifi_conn_deadline) < 0) break;
+        found = WIFI_SCAN_FAILED;
+      }
+      adaptive_extras::WifiScanHit hits[32];
+      static char hit_ssids[32][33];
+      int hit_count = 0;
+      if (found > 0) {
+        for (int i = 0; i < found && hit_count < 32; i++) {
+          snprintf(hit_ssids[hit_count], sizeof(hit_ssids[hit_count]), "%s",
+                   WiFi.SSID(i).c_str());
+          hits[hit_count].ssid = hit_ssids[hit_count];
+          hits[hit_count].rssi_dbm = WiFi.RSSI(i);
+          hit_count++;
+        }
+      }
+      WiFi.scanDelete();
+      const char* ssids[4] = {wifi_net_ssid[0], wifi_net_ssid[1],
+                              wifi_net_ssid[2], wifi_net_ssid[3]};
+      wifi_join_count = adaptive_extras::wifiJoinOrder(
+          ssids, 4, hits, hit_count, found >= 0, wifi_join_order);
+      wifi_join_idx = 0;
+      wifiTryNextCandidate();
+      break;
+    }
+    case WifiConnState::Connecting:
+      if (WiFi.status() == WL_CONNECTED) {
+        wifi_conn_state = WifiConnState::Connected;
+        wifi_needs_reconnect = false;
+        WIFI_DEBUG_PRINTLN("wifi: connected slot %d ssid %s ip %s",
+                           wifi_current_slot + 1, wifi_ssid,
+                           WiFi.localIP().toString().c_str());
+      } else if (WiFi.status() == WL_CONNECT_FAILED ||
+                 WiFi.status() == WL_NO_SSID_AVAIL ||
+                 (long)(now - wifi_conn_deadline) >= 0) {
+        WiFi.disconnect();
+        wifiTryNextCandidate();
+      }
+      break;
+    case WifiConnState::Connected:
+      if (WiFi.status() != WL_CONNECTED || wifi_needs_reconnect) {
+        // AP lost: brief pause, then rescan/reselect (may roam to a
+        // stronger saved network). Backoff state prevents thrash if
+        // nothing joins.
+        wifi_conn_state = WifiConnState::Backoff;
+        wifi_backoff_until = now + 5000UL;
+        wifi_needs_reconnect = false;
+        wifi_current_slot = -1;
+      }
+      break;
+    case WifiConnState::Backoff:
+      if ((long)(now - wifi_backoff_until) >= 0) beginWifiSelection();
+      break;
+  }
+}
+#endif  // ENABLE_WIFI_INTERFACE && ESP32
 
 // The power gate applies to BLE companion builds only: a WiFi-only
 // build is a headless docked node by definition and keeps boot-time
@@ -146,32 +302,10 @@ void halt() {
 // battery is above 25% — see adaptive_extras::WifiPowerGate. BLE runs
 // throughout; the TCP companion port is unauthenticated, so it only
 // exists while the node is docked on power.
-#include <helpers/AdaptiveExtras.h>
 static adaptive_extras::WifiPowerGate wifi_gate;
 static bool wifi_active = false;
 static bool wifi_mdns_started = false;
 static unsigned long wifi_gate_last_eval = 0;
-
-// Pull effective SSID/password/enabled from prefs. Returns true when
-// anything changed, so a CLI prefs edit applies live (gate restarts).
-static bool syncWifiPrefs() {
-  const char* eff_ssid = the_mesh.getNodePrefs()->wifi_ssid[0]
-      ? the_mesh.getNodePrefs()->wifi_ssid : WIFI_SSID;
-  const char* eff_pwd = the_mesh.getNodePrefs()->wifi_ssid[0]
-      ? the_mesh.getNodePrefs()->wifi_pwd : WIFI_PWD;
-  bool configured = the_mesh.getNodePrefs()->wifi_enabled && eff_ssid[0];
-  bool changed = configured != wifi_enabled ||
-                 strcmp(eff_ssid, wifi_ssid) != 0 ||
-                 strcmp(eff_pwd, wifi_pwd) != 0;
-  if (changed) {
-    strncpy(wifi_ssid, eff_ssid, sizeof(wifi_ssid) - 1);
-    wifi_ssid[sizeof(wifi_ssid) - 1] = 0;
-    strncpy(wifi_pwd, eff_pwd, sizeof(wifi_pwd) - 1);
-    wifi_pwd[sizeof(wifi_pwd) - 1] = 0;
-    wifi_enabled = configured;
-  }
-  return changed;
-}
 
 static void startWifiMdns() {
 #ifdef HAS_ESP_MDNS
@@ -207,10 +341,9 @@ static void startWifiMdns() {
 
 static void startWifi() {
   board.setInhibitSleep(true);   // prevent sleep while WiFi is active
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WIFI_DEBUG_PRINTLN("power gate: starting WiFi, connecting to %s", wifi_ssid);
-  WiFi.begin(wifi_ssid, wifi_pwd);
+  WIFI_DEBUG_PRINTLN("power gate: starting WiFi (%d saved network(s))",
+                     the_mesh.getNodePrefs()->wifiNetworkCount());
+  beginWifiSelection();
   wifi_interface.begin(TCP_PORT);
   wifi_interface.enable();
   wifi_active = true;
@@ -228,8 +361,7 @@ static void stopWifi() {
     wifi_mdns_started = false;
   }
 #endif
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
+  stopWifiConnection();
   board.setInhibitSleep(false);
   wifi_active = false;
   wifi_needs_reconnect = false;
@@ -381,17 +513,19 @@ void setup() {
   wifi_interface.disable();
   WIFI_DEBUG_PRINTLN("wifi configured=%d, power gate armed", (int)wifi_enabled);
 #else
-  // use wifi ssid and password from prefs if ssid is not empty, otherwise use the build flag defaults
+#if defined(ESP32)
+  syncWifiPrefs();  // all saved networks; manager picks strongest present
+#else
+  // RP2040: slot 1 only (no scan-based selection on this platform)
   if (the_mesh.getNodePrefs()->wifi_ssid[0]) {
     strcpy(wifi_ssid, the_mesh.getNodePrefs()->wifi_ssid);
     strcpy(wifi_pwd, the_mesh.getNodePrefs()->wifi_pwd);
   }
-  // only start wifi if enabled and ssid is not empty
   wifi_enabled = the_mesh.getNodePrefs()->wifi_enabled && wifi_ssid[0];
+#endif
   if (wifi_enabled) {
 #if defined(ESP32)
     board.setInhibitSleep(true);   // prevent sleep when WiFi is active
-    WiFi.setAutoReconnect(true);
     WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info){
         if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
             WIFI_DEBUG_PRINTLN("WiFi disconnected (reason=%s). Flagging for reconnect...",
@@ -403,16 +537,16 @@ void setup() {
         }
     });
 #endif
-    WIFI_DEBUG_PRINTLN("connecting to %s", wifi_ssid);
-
-#if defined(RP2040_PLATFORM)
+#if defined(ESP32)
+    WIFI_DEBUG_PRINTLN("wifi: %d saved network(s), selecting strongest present",
+                       the_mesh.getNodePrefs()->wifiNetworkCount());
+    beginWifiSelection();
+#elif defined(RP2040_PLATFORM)
     // the join itself blocks inside the core (CYW43::begin busy-waits for the
     // association), so every attempt stalls the mesh loop. beginNoBlock() only skips the
     // extra DHCP wait. Give the first connect a full window, then bound the retries below.
     WiFi.beginNoBlock(wifi_ssid, wifi_pwd);
     last_wifi_reconnect_attempt = millis();   // let DHCP finish before the poll can retry
-#else
-    WiFi.begin(wifi_ssid, wifi_pwd);
 #endif
     wifi_interface.begin(TCP_PORT);
     interface_manager.addInterface(InterfaceType::WiFi, &wifi_interface);
@@ -560,19 +694,25 @@ void loop() {
       }
   #endif
 
-    // Safely attempt to reconnect if flagged. On RP2040 each attempt blocks the mesh loop
-    // for up to WIFI_RETRY_TIMEOUT, so retry less often and cap how long a join may stall.
+#if defined(ESP32) && defined(WIFI_POWER_GATE)
+    if (wifi_active) wifiConnectionLoop();
+#elif defined(ESP32) && !defined(WIFI_POWER_GATE)
+    if (syncWifiPrefs()) {
+      if (wifi_enabled) beginWifiSelection();
+      else stopWifiConnection();
+    } else {
+      wifiConnectionLoop();
+    }
+#elif defined(RP2040_PLATFORM)
+    // Each attempt blocks the mesh loop for up to WIFI_RETRY_TIMEOUT,
+    // so retry less often and cap how long a join may stall.
     if (wifi_needs_reconnect && (millis() - last_wifi_reconnect_attempt > WIFI_RETRY_INTERVAL)) {
       WIFI_DEBUG_PRINTLN("Attempting manual WiFi reconnect to %s (status %d)...", wifi_ssid, WiFi.status());
-    #if defined(RP2040_PLATFORM)
-        WiFi.setTimeout(WIFI_RETRY_TIMEOUT);
-        WiFi.beginNoBlock(wifi_ssid, wifi_pwd);   // no reconnect() on this platform
-    #else
-        WiFi.disconnect();
-        WiFi.reconnect();
-    #endif
+      WiFi.setTimeout(WIFI_RETRY_TIMEOUT);
+      WiFi.beginNoBlock(wifi_ssid, wifi_pwd);   // no reconnect() on this platform
       last_wifi_reconnect_attempt = millis();
     }
+#endif
   }
 #endif
 }

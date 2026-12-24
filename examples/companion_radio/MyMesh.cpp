@@ -33,9 +33,14 @@ static void buildUpdateCfg(NodePrefs& prefs, fwupdate_esp32::Config& cfg,
 #if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
   cfg.wifi_ssid = prefs.getWifiSSID();
   cfg.wifi_pwd = prefs.wifi_pwd;
+  for (int i = 0; i < 4; i++) {
+    cfg.wifi_networks[i].ssid = i == 0 ? prefs.getWifiSSID() : prefs.wifiSlotSsid(i);
+    cfg.wifi_networks[i].pwd = prefs.wifiSlotPwd(i);
+  }
 #else
   cfg.wifi_ssid = "";
   cfg.wifi_pwd = "";
+  for (int i = 0; i < 4; i++) { cfg.wifi_networks[i].ssid = ""; cfg.wifi_networks[i].pwd = ""; }
 #endif
   cfg.current_version = FIRMWARE_VERSION;
   cfg.auto_check = prefs.update_auto_check != 0;
@@ -2620,33 +2625,71 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
 
 #if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
-  if (memcmp(command, "set wifi.ssid ", 14) == 0) {
-    StrHelper::strncpy(_prefs.wifi_ssid, &command[14], sizeof(_prefs.wifi_ssid));
-    savePrefs();
-    sprintf(reply, "> wifi.ssid is now %s (set wifi.pwd too, then set wifi.enabled 1)", _prefs.wifi_ssid);
-    return true;
+  // Multi-SSID: wifi.ssid/wifi.pwd are slot 1 (unchanged aliases);
+  // wifi.ssid2..4 / wifi.pwd2..4 are slots 2-4. Setting an SSID with no
+  // value clears that slot; setting a pwd with no value makes it an
+  // open network. Passwords are never echoed.
+  {
+    // Parse "set|get wifi.(ssid|pwd)[2-4][ value]" / "set wifi.clear[2-4]"
+    int wifi_slot = -1;
+    const char* wifi_value = nullptr;
+    bool wifi_is_set = memcmp(command, "set wifi.", 9) == 0;
+    bool wifi_is_get = memcmp(command, "get wifi.", 9) == 0;
+    const char* wifi_field = nullptr;
+    if (wifi_is_set || wifi_is_get) {
+      const char* rest = command + 9;
+      if (memcmp(rest, "ssid", 4) == 0) { wifi_field = "ssid"; rest += 4; }
+      else if (memcmp(rest, "pwd", 3) == 0) { wifi_field = "pwd"; rest += 3; }
+      else if (wifi_is_set && memcmp(rest, "clear", 5) == 0) { wifi_field = "clear"; rest += 5; }
+      if (wifi_field) {
+        if (*rest >= 50 && *rest <= 52) { wifi_slot = *rest - 49; rest++; }  // 2..4 -> slot 1..3
+        else wifi_slot = 0;
+        if (*rest == 0) wifi_value = "";
+        else if (*rest == 32) wifi_value = rest + 1;
+        else wifi_field = nullptr;
+        if (wifi_is_get && wifi_value && wifi_value[0]) wifi_field = nullptr;
+      }
+    }
+    if (wifi_field && wifi_slot >= 0) {
+      char* ssid_buf = _prefs.wifiSlotSsidBuf(wifi_slot);
+      char* pwd_buf = _prefs.wifiSlotPwdBuf(wifi_slot);
+      const char* suffix = wifi_slot == 0 ? "" : (wifi_slot == 1 ? "2" : (wifi_slot == 2 ? "3" : "4"));
+      if (strcmp(wifi_field, "clear") == 0) {
+        ssid_buf[0] = 0;
+        pwd_buf[0] = 0;
+        savePrefs();
+        sprintf(reply, "> wifi slot %d cleared", wifi_slot + 1);
+      } else if (wifi_is_set && strcmp(wifi_field, "ssid") == 0) {
+        StrHelper::strncpy(ssid_buf, wifi_value, 33);
+        if (!ssid_buf[0]) pwd_buf[0] = 0;
+        savePrefs();
+        if (ssid_buf[0]) {
+          sprintf(reply, "> wifi.ssid%s is now %s (set wifi.pwd%s too, then set wifi.enabled 1)",
+                  suffix, ssid_buf, suffix);
+        } else {
+          sprintf(reply, "> wifi slot %d cleared", wifi_slot + 1);
+        }
+      } else if (wifi_is_set && strcmp(wifi_field, "pwd") == 0) {
+        StrHelper::strncpy(pwd_buf, wifi_value, 64);
+        savePrefs();
+        sprintf(reply, "> wifi.pwd%s updated%s", suffix, pwd_buf[0] ? "" : " (open network)");
+      } else if (wifi_is_get && strcmp(wifi_field, "ssid") == 0) {
+        const char* eff = wifi_slot == 0 ? _prefs.getWifiSSID() : ssid_buf;
+        sprintf(reply, "> %s", eff[0] ? eff : "(not set)");
+      } else {  // get pwd: never echo, CLI is reachable over unauthenticated TCP
+        strcpy(reply, pwd_buf[0] ? "> (set)" : "> (not set)");
+      }
+      return true;
+    }
   }
-  if (memcmp(command, "set wifi.pwd ", 13) == 0) {
-    StrHelper::strncpy(_prefs.wifi_pwd, &command[13], sizeof(_prefs.wifi_pwd));
-    savePrefs();
-    strcpy(reply, "> wifi.pwd updated");
-    return true;
-  }
-  if (strcmp(command, "get wifi.pwd") == 0) {
-    // Never echo the password: this CLI is reachable over the
-    // unauthenticated WiFi TCP companion port.
-    strcpy(reply, _prefs.wifi_pwd[0] ? "> (set)" : "> (not set)");
-    return true;
-  }
-  if (strcmp(command, "set wifi.clear") == 0) {
-    _prefs.wifi_ssid[0] = 0;
-    _prefs.wifi_pwd[0] = 0;
-    savePrefs();
-    strcpy(reply, "> wifi config cleared");
-    return true;
-  }
-  if (strcmp(command, "get wifi.ssid") == 0) {
-    sprintf(reply, "> %s", _prefs.getWifiSSID()[0] ? _prefs.getWifiSSID() : "(not set)");
+  if (strcmp(command, "get wifi.networks") == 0) {
+    int pos = sprintf(reply, "> %d network(s):", _prefs.wifiNetworkCount());
+    for (int i = 0; i < NodePrefs::kWifiSlots; i++) {
+      const char* ssid = i == 0 ? _prefs.getWifiSSID() : _prefs.wifiSlotSsid(i);
+      if (!ssid[0]) continue;
+      pos += sprintf(reply + pos, " [%d] %s pwd=%s", i + 1, ssid,
+                     _prefs.wifiSlotPwd(i)[0] ? "(set)" : "(open)");
+    }
     return true;
   }
   if (memcmp(command, "set wifi.enabled ", 17) == 0) {
@@ -2660,7 +2703,18 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
   if (strcmp(command, "get wifi.status") == 0) {
-    strcpy(reply, WiFi.status() == WL_CONNECTED ? "> connected" : "> disconnected");
+    if (WiFi.status() == WL_CONNECTED) {
+      String cur = WiFi.SSID();
+      int slot = 0;
+      for (int i = 0; i < NodePrefs::kWifiSlots; i++) {
+        const char* ssid = i == 0 ? _prefs.getWifiSSID() : _prefs.wifiSlotSsid(i);
+        if (ssid[0] && cur == ssid) { slot = i + 1; break; }
+      }
+      if (slot) sprintf(reply, "> connected ssid=%s slot=%d rssi=%d", cur.c_str(), slot, (int)WiFi.RSSI());
+      else sprintf(reply, "> connected ssid=%s rssi=%d", cur.c_str(), (int)WiFi.RSSI());
+    } else {
+      strcpy(reply, "> disconnected");
+    }
     return true;
   }
   if (strcmp(command, "get wifi.ip") == 0) {

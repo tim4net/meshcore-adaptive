@@ -1,6 +1,7 @@
 #if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE)
 #include "FirmwareUpdater.h"
 #include <helpers/FirmwareUpdateLogic.h>
+#include <helpers/AdaptiveExtras.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -90,19 +91,46 @@ static void scheduleRestart() {
 
 static bool ensureWifi(const Config& cfg, char* reply, int reply_size) {
   if (WiFi.status() == WL_CONNECTED) return true;
-  if (!cfg.wifi_ssid || !cfg.wifi_ssid[0]) {
+  const char* ssids[4];
+  int configured = 0;
+  for (int i = 0; i < 4; i++) {
+    ssids[i] = cfg.wifi_networks[i].ssid ? cfg.wifi_networks[i].ssid : "";
+    if (ssids[i][0]) configured++;
+  }
+  if (!configured) {
     snprintf(reply, reply_size, "Error: wifi not connected and no ssid configured");
     return false;
   }
   WiFi.mode(WIFI_STA);
-  WiFi.begin(cfg.wifi_ssid, cfg.wifi_pwd ? cfg.wifi_pwd : "");
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) delay(200);
-  if (WiFi.status() != WL_CONNECTED) {
-    snprintf(reply, reply_size, "Error: wifi join failed");
-    return false;
+  // Scan first (blocking here is fine: update task/CLI context), join
+  // the strongest saved network present; scan failure or none seen
+  // falls back to slot order. Each join is bounded.
+  adaptive_extras::WifiScanHit hits[32];
+  char hit_ssids[32][33];
+  int found = WiFi.scanNetworks();
+  int hit_count = 0;
+  if (found > 0) {
+    for (int i = 0; i < found && hit_count < 32; i++) {
+      String ssid = WiFi.SSID(i);
+      snprintf(hit_ssids[hit_count], sizeof(hit_ssids[hit_count]), "%s", ssid.c_str());
+      hits[hit_count].ssid = hit_ssids[hit_count];
+      hits[hit_count].rssi_dbm = WiFi.RSSI(i);
+      hit_count++;
+    }
   }
-  return true;
+  WiFi.scanDelete();
+  int order[4];
+  int n = adaptive_extras::wifiJoinOrder(ssids, 4, hits, hit_count, found >= 0, order);
+  for (int k = 0; k < n; k++) {
+    int slot = order[k];
+    WiFi.begin(ssids[slot], cfg.wifi_networks[slot].pwd ? cfg.wifi_networks[slot].pwd : "");
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) delay(200);
+    if (WiFi.status() == WL_CONNECTED) return true;
+    WiFi.disconnect();
+  }
+  snprintf(reply, reply_size, "Error: wifi join failed");
+  return false;
 }
 
 // Fetch + parse + signature-verify the manifest. No image is downloaded.
@@ -296,6 +324,8 @@ struct AutoCheckArgs {
   char pubkey_hex[65];
   char wifi_ssid[33];
   char wifi_pwd[64];
+  char net_ssid[4][33];
+  char net_pwd[4][64];
   char current_version[32];
   bool auto_apply;
 };
@@ -314,6 +344,12 @@ void spawnAutoCheck(const Config& cfg) {
            cfg.wifi_ssid ? cfg.wifi_ssid : "");
   snprintf(args->wifi_pwd, sizeof(args->wifi_pwd), "%s",
            cfg.wifi_pwd ? cfg.wifi_pwd : "");
+  for (int i = 0; i < 4; i++) {
+    snprintf(args->net_ssid[i], sizeof(args->net_ssid[i]), "%s",
+             cfg.wifi_networks[i].ssid ? cfg.wifi_networks[i].ssid : "");
+    snprintf(args->net_pwd[i], sizeof(args->net_pwd[i]), "%s",
+             cfg.wifi_networks[i].pwd ? cfg.wifi_networks[i].pwd : "");
+  }
   snprintf(args->current_version, sizeof(args->current_version), "%s",
            cfg.current_version ? cfg.current_version : "");
   args->auto_apply = cfg.auto_apply;
@@ -324,6 +360,10 @@ void spawnAutoCheck(const Config& cfg) {
     c.pubkey_hex = a->pubkey_hex;
     c.wifi_ssid = a->wifi_ssid;
     c.wifi_pwd = a->wifi_pwd;
+    for (int i = 0; i < 4; i++) {
+      c.wifi_networks[i].ssid = a->net_ssid[i];
+      c.wifi_networks[i].pwd = a->net_pwd[i];
+    }
     c.current_version = a->current_version;
     c.auto_check = true;
     c.auto_apply = a->auto_apply;

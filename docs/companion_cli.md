@@ -442,16 +442,28 @@ Radio parameters are common to all roles and handled by `CommonRadioPrefs`.
 ### Wifi
 
 On BLE companion builds (ESP32) WiFi is power-gated at runtime: with
-`wifi.enabled 1` and an SSID set, the TCP companion interface (port
-5000, unauthenticated — trusted LAN only) starts when external USB-host
-power is present and battery is above 25%, and stops when power goes
-away or battery falls to 20%. Prefs edits apply live, no reboot.
-`get wifi.pwd` never echoes the password, only `(set)` / `(not set)`.
+`wifi.enabled 1` and at least one saved network, the TCP companion
+interface (port 5000, unauthenticated — trusted LAN only) starts when
+external USB-host power is present and battery is above 25%, and stops
+when power goes away or battery falls to 20%. Prefs edits apply live,
+no reboot. `get wifi.pwd*` never echoes a password, only `(set)` /
+`(not set)`.
+
+Up to **4 networks** can be saved (since adaptive.16). Slot 1 is the
+original `wifi.ssid`/`wifi.pwd`; slots 2-4 are `wifi.ssid2`..`wifi.ssid4`
+and `wifi.pwd2`..`wifi.pwd4`. On WiFi start the node scans and joins the
+strongest saved network present; if the scan fails or none is visible
+(hidden SSID), slots are tried in order with a bounded 15 s each, then
+it backs off 60 s before rescanning. An empty password is an open
+network. Prefs from older firmware load as slot 1 unchanged; older
+firmware reading newer prefs keeps slot 1 (slots 2-4 are dropped only
+if old firmware re-saves prefs).
 
 #### Get status
 **Usage:**
-- `get wifi.status`
+- `get wifi.status` — `connected ssid=<ssid> slot=<1-4> rssi=<dBm>` or `disconnected`
 - `get wifi.ip`
+- `get wifi.networks` — saved slots (SSIDs only, passwords shown as `(set)`/`(open)`)
 
 ---
 
@@ -465,23 +477,26 @@ away or battery falls to 20%. Prefs edits apply live, no reboot.
 
 ---
 
-#### Set SSID
+#### Set SSID (slots 1-4)
 **Usage:**
-- `set wifi.ssid <value>`
-- `get wifi.ssid`
+- `set wifi.ssid <value>` / `get wifi.ssid` — slot 1
+- `set wifi.ssid2 <value>` / `get wifi.ssid2` — slot 2 (likewise `ssid3`, `ssid4`)
+- `set wifi.ssid2` with no value, or `set wifi.clear2`, clears slot 2
+  (`set wifi.clear` clears slot 1)
 
 **Parameters:**
 - `value`: ssid as a string
 
 ---
 
-#### Set password
+#### Set password (slots 1-4)
 **Usage:**
-- `set wifi.pwd <value>`
-- `get wifi.pwd`
+- `set wifi.pwd <value>` / `get wifi.pwd` — slot 1
+- `set wifi.pwd2 <value>` / `get wifi.pwd2` — slot 2 (likewise `pwd3`, `pwd4`)
+- `set wifi.pwd2` with no value makes slot 2 an open network
 
 **Parameters:**
-- `value`: password string
+- `value`: password string (never echoed back)
 
 ---
 

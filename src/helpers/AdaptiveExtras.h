@@ -268,4 +268,74 @@ private:
   uint32_t _low_batt_since = 0;
 };
 
+
+// ---- Multi-SSID WiFi selection --------------------------------------------
+// Up to four saved networks. On WiFi start the caller scans and joins the
+// strongest known SSID present; if the scan fails or finds none of the
+// saved networks, slots are tried in saved order with bounded timeouts
+// (caller-side). Pure logic: caller supplies saved SSIDs and scan results.
+inline constexpr int kWifiMaxNetworks = 4;
+
+struct WifiScanHit {
+  const char* ssid;
+  int rssi_dbm;
+};
+
+// Fill order_out with slot indices in join-attempt order, return count.
+// scan_ok=false (scan failed/unavailable): configured slots in saved
+// order. scan_ok=true: slots whose SSID was seen, strongest RSSI first
+// (ties: earlier slot first); if none seen, fall back to saved order so
+// a hidden-SSID network still gets its bounded attempt. Empty slots are
+// skipped; duplicate SSIDs keep only the earliest slot (one attempt per
+// SSID per cycle, so a stale duplicate password cannot thrash the join).
+inline int wifiJoinOrder(const char* const saved_ssids[], int saved_count,
+                         const WifiScanHit scan[], int scan_count,
+                         bool scan_ok, int order_out[]) {
+  int slots[kWifiMaxNetworks];
+  int n = 0;
+  for (int i = 0; i < saved_count && i < kWifiMaxNetworks; i++) {
+    if (!saved_ssids[i] || !saved_ssids[i][0]) continue;
+    bool dup = false;
+    for (int j = 0; j < n; j++) {
+      if (strcmp(saved_ssids[slots[j]], saved_ssids[i]) == 0) dup = true;
+    }
+    if (!dup) slots[n++] = i;
+  }
+  if (n == 0) return 0;
+  if (!scan_ok || scan_count <= 0) {
+    for (int i = 0; i < n; i++) order_out[i] = slots[i];
+    return n;
+  }
+  int rssi[kWifiMaxNetworks];
+  bool seen[kWifiMaxNetworks] = {false, false, false, false};
+  for (int i = 0; i < n; i++) {
+    rssi[i] = -127;
+    for (int k = 0; k < scan_count; k++) {
+      if (scan[k].ssid && strcmp(scan[k].ssid, saved_ssids[slots[i]]) == 0) {
+        seen[i] = true;
+        if (scan[k].rssi_dbm > rssi[i]) rssi[i] = scan[k].rssi_dbm;
+      }
+    }
+  }
+  int m = 0;
+  for (int i = 0; i < n; i++) if (seen[i]) order_out[m++] = i;
+  if (m == 0) {
+    for (int i = 0; i < n; i++) order_out[i] = slots[i];
+    return n;
+  }
+  // insertion sort by RSSI desc, slot order asc on ties (n <= 4)
+  for (int i = 1; i < m; i++) {
+    int cur = order_out[i];
+    int j = i - 1;
+    while (j >= 0 && (rssi[order_out[j]] < rssi[cur] ||
+           (rssi[order_out[j]] == rssi[cur] && slots[order_out[j]] > slots[cur]))) {
+      order_out[j + 1] = order_out[j];
+      j--;
+    }
+    order_out[j + 1] = cur;
+  }
+  for (int i = 0; i < m; i++) order_out[i] = slots[order_out[i]];
+  return m;
+}
+
 }  // namespace adaptive_extras

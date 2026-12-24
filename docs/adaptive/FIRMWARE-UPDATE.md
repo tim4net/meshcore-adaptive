@@ -85,6 +85,9 @@ tools/firmware_update_sign.py genkey --key ~/.meshcore-update-key.pem
 # per node, once (pubkey + home WiFi); URL defaults to GitHub latest
 #   set update.pubkey <hex from genkey>
 #   set wifi.ssid <home ssid> / set wifi.pwd <pwd> / set wifi.enabled 1
+#   optional second network (e.g. another house/camp), up to 4 total:
+#   set wifi.ssid2 <ssid> / set wifi.pwd2 <pwd>   (ssid3/ssid4 likewise)
+#   get wifi.networks / get wifi.status          (verify slots + join)
 #   get update          (version, slots, auto flags, availability)
 #   get update.url      (effective manifest URL)
 #   update check / update apply / update rollback
@@ -102,9 +105,12 @@ tools/firmware_update_sign.py genkey --key ~/.meshcore-update-key.pem
 
 WiFi must be configured (`set wifi.ssid`, `set wifi.pwd`,
 `set wifi.enabled 1`); on BLE builds the power gate starts WiFi when the
-node is USB-host powered with battery >25%. If WiFi is down when
-`update check/apply` runs, the updater joins the configured network
-itself.
+node is USB-host powered with battery >25%. Up to 4 networks can be
+saved (`wifi.ssid2`..`wifi.ssid4`); on WiFi start the node scans and
+joins the strongest saved network present, falling back to slot order
+with bounded attempts and a 60 s backoff. If WiFi is down when
+`update check/apply` runs, the updater joins a saved network itself
+(same selection).
 
 ## Why not over the mesh?
 

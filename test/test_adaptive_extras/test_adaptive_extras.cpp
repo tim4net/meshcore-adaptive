@@ -228,6 +228,88 @@ TEST(WifiPowerGate, MillisWrap) {
   EXPECT_EQ(Action::Stop, gate.update(t0 + 4000 + 15000, true, false, 90));
 }
 
+// ---- Multi-SSID selection -------------------------------------------------
+TEST(WifiJoinOrder, StrongestKnownFirst) {
+  const char* saved[] = {"home", "camp", "office", ""};
+  WifiScanHit scan[] = {{"office", -80}, {"home", -70}, {"camp", -45}, {"other", -30}};
+  int order[4];
+  int n = wifiJoinOrder(saved, 4, scan, 4, true, order);
+  ASSERT_EQ(3, n);
+  EXPECT_EQ(1, order[0]);  // camp strongest
+  EXPECT_EQ(0, order[1]);
+  EXPECT_EQ(2, order[2]);
+}
+
+TEST(WifiJoinOrder, OnlyPresentNetworksTried) {
+  const char* saved[] = {"home", "camp", "", ""};
+  WifiScanHit scan[] = {{"camp", -60}};
+  int order[4];
+  int n = wifiJoinOrder(saved, 4, scan, 1, true, order);
+  ASSERT_EQ(1, n);
+  EXPECT_EQ(1, order[0]);
+}
+
+TEST(WifiJoinOrder, NonePresentFallsBackToSlotOrder) {
+  // Hidden SSID case: scan succeeds, nothing saved is visible.
+  const char* saved[] = {"", "camp", "home", ""};
+  WifiScanHit scan[] = {{"other", -40}};
+  int order[4];
+  int n = wifiJoinOrder(saved, 4, scan, 1, true, order);
+  ASSERT_EQ(2, n);
+  EXPECT_EQ(1, order[0]);
+  EXPECT_EQ(2, order[1]);
+}
+
+TEST(WifiJoinOrder, ScanFailureFallsBackToSlotOrder) {
+  const char* saved[] = {"home", "", "camp", "office"};
+  int order[4];
+  int n = wifiJoinOrder(saved, 4, nullptr, 0, false, order);
+  ASSERT_EQ(3, n);
+  EXPECT_EQ(0, order[0]);
+  EXPECT_EQ(2, order[1]);
+  EXPECT_EQ(3, order[2]);
+}
+
+TEST(WifiJoinOrder, DuplicatesKeepEarliestSlotOnly) {
+  const char* saved[] = {"home", "home", "camp", ""};
+  WifiScanHit scan[] = {{"home", -50}, {"camp", -55}};
+  int order[4];
+  int n = wifiJoinOrder(saved, 4, scan, 2, true, order);
+  ASSERT_EQ(2, n);
+  EXPECT_EQ(0, order[0]);
+  EXPECT_EQ(2, order[1]);
+}
+
+TEST(WifiJoinOrder, DuplicateApEntriesUseStrongestRssi) {
+  const char* saved[] = {"home", "camp", "", ""};
+  WifiScanHit scan[] = {{"home", -85}, {"camp", -60}, {"home", -40}};
+  int order[4];
+  int n = wifiJoinOrder(saved, 4, scan, 3, true, order);
+  ASSERT_EQ(2, n);
+  EXPECT_EQ(0, order[0]);
+  EXPECT_EQ(1, order[1]);
+}
+
+TEST(WifiJoinOrder, EmptyAndNullSlotsSkipped) {
+  const char* saved[] = {"", nullptr, "", ""};
+  int order[4];
+  EXPECT_EQ(0, wifiJoinOrder(saved, 4, nullptr, 0, false, order));
+  const char* one[] = {"", "", "", "camp"};
+  WifiScanHit scan[] = {{"camp", -70}};
+  ASSERT_EQ(1, wifiJoinOrder(one, 4, scan, 1, true, order));
+  EXPECT_EQ(3, order[0]);
+}
+
+TEST(WifiJoinOrder, RssiTieBreaksBySlotOrder) {
+  const char* saved[] = {"home", "camp", "", ""};
+  WifiScanHit scan[] = {{"camp", -60}, {"home", -60}};
+  int order[4];
+  ASSERT_EQ(2, wifiJoinOrder(saved, 4, scan, 2, true, order));
+  EXPECT_EQ(0, order[0]);
+  EXPECT_EQ(1, order[1]);
+}
+
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

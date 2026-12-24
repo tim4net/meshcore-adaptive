@@ -77,8 +77,19 @@ public:
   #ifndef WIFI_SSID
     #define WIFI_SSID ""
   #endif
-  char wifi_ssid[33] = {0};   // if empty, the compile-time WIFI_SSID is used
+  // Up to 4 saved networks (meshcore-adaptive multi-SSID). Slot 1 keeps
+  // the original keys, so prefs written by older firmware load as slot 1
+  // unchanged, and older firmware reading newer prefs keeps slot 1
+  // (unknown keys are ignored on load; slots 2-4 are only lost if old
+  // firmware re-saves prefs). Empty pwd = open network.
+  char wifi_ssid[33] = {0};   // slot 1; if empty, compile-time WIFI_SSID is used
   char wifi_pwd[64] = {0};
+  char wifi_ssid2[33] = {0};
+  char wifi_pwd2[64] = {0};
+  char wifi_ssid3[33] = {0};
+  char wifi_pwd3[64] = {0};
+  char wifi_ssid4[33] = {0};
+  char wifi_pwd4[64] = {0};
 #if defined(BLE_PIN_CODE)
   // BLE companion builds default WiFi off for battery: WiFi/mDNS must be
   // explicitly enabled (set wifi.enabled 1) instead of starting by default.
@@ -88,6 +99,57 @@ public:
 #endif
   // use ssid from prefs, or fallback to ssid from build flags
   const char* getWifiSSID() const { return wifi_ssid[0] ? wifi_ssid : WIFI_SSID; }
+  static constexpr int kWifiSlots = 4;
+  // Slot 0..3 SSID/password as stored (slot 0 has no build-flag fallback
+  // here; callers wanting the effective slot-1 SSID use getWifiSSID()).
+  const char* wifiSlotSsid(int slot) const {
+    switch (slot) {
+      case 0: return wifi_ssid;
+      case 1: return wifi_ssid2;
+      case 2: return wifi_ssid3;
+      case 3: return wifi_ssid4;
+      default: return "";
+    }
+  }
+  const char* wifiSlotPwd(int slot) const {
+    switch (slot) {
+      case 0: return wifi_pwd;
+      case 1: return wifi_pwd2;
+      case 2: return wifi_pwd3;
+      case 3: return wifi_pwd4;
+      default: return "";
+    }
+  }
+  char* wifiSlotSsidBuf(int slot) {
+    switch (slot) {
+      case 0: return wifi_ssid;
+      case 1: return wifi_ssid2;
+      case 2: return wifi_ssid3;
+      case 3: return wifi_ssid4;
+      default: return nullptr;
+    }
+  }
+  char* wifiSlotPwdBuf(int slot) {
+    switch (slot) {
+      case 0: return wifi_pwd;
+      case 1: return wifi_pwd2;
+      case 2: return wifi_pwd3;
+      case 3: return wifi_pwd4;
+      default: return nullptr;
+    }
+  }
+  // Any saved network (or the compile-time fallback) configured?
+  bool hasWifiNetwork() const {
+    if (getWifiSSID()[0]) return true;
+    return wifi_ssid2[0] || wifi_ssid3[0] || wifi_ssid4[0];
+  }
+  int wifiNetworkCount() const {
+    int n = getWifiSSID()[0] ? 1 : 0;
+    if (wifi_ssid2[0]) n++;
+    if (wifi_ssid3[0]) n++;
+    if (wifi_ssid4[0]) n++;
+    return n;
+  }
 #endif
 #ifdef DISPLAY_CLASS
   #ifndef UI_SHOW_CLOCK
@@ -291,6 +353,12 @@ private:
     void structure() override {
       def("ssid", _parent->wifi_ssid, sizeof(_parent->wifi_ssid));
       def("pwd", _parent->wifi_pwd, sizeof(_parent->wifi_pwd));
+      def("ssid2", _parent->wifi_ssid2, sizeof(_parent->wifi_ssid2));
+      def("pwd2", _parent->wifi_pwd2, sizeof(_parent->wifi_pwd2));
+      def("ssid3", _parent->wifi_ssid3, sizeof(_parent->wifi_ssid3));
+      def("pwd3", _parent->wifi_pwd3, sizeof(_parent->wifi_pwd3));
+      def("ssid4", _parent->wifi_ssid4, sizeof(_parent->wifi_ssid4));
+      def("pwd4", _parent->wifi_pwd4, sizeof(_parent->wifi_pwd4));
       def("enabled", _parent->wifi_enabled);
     }
   public:
