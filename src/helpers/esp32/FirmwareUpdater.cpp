@@ -105,17 +105,22 @@ static bool ensureWifi(const Config& cfg, char* reply, int reply_size) {
   // Scan first (blocking here is fine: update task/CLI context), join
   // the strongest saved network present; scan failure or none seen
   // falls back to slot order. Each join is bounded.
-  adaptive_extras::WifiScanHit hits[32];
-  char hit_ssids[32][33];
+  // Match-only hits pointing at saved SSID strings: no scan-result
+  // buffers on the CLI task stack (scan + TLS already strain it).
+  adaptive_extras::WifiScanHit hits[8];
   int found = WiFi.scanNetworks();
   int hit_count = 0;
   if (found > 0) {
-    for (int i = 0; i < found && hit_count < 32; i++) {
+    for (int i = 0; i < found && hit_count < 8; i++) {
       String ssid = WiFi.SSID(i);
-      snprintf(hit_ssids[hit_count], sizeof(hit_ssids[hit_count]), "%s", ssid.c_str());
-      hits[hit_count].ssid = hit_ssids[hit_count];
-      hits[hit_count].rssi_dbm = WiFi.RSSI(i);
-      hit_count++;
+      for (int slot = 0; slot < 4; slot++) {
+        if (ssids[slot][0] && ssid == ssids[slot]) {
+          hits[hit_count].ssid = ssids[slot];
+          hits[hit_count].rssi_dbm = WiFi.RSSI(i);
+          hit_count++;
+          break;
+        }
+      }
     }
   }
   WiFi.scanDelete();

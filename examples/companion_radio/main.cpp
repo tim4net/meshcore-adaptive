@@ -235,16 +235,19 @@ static void wifiConnectionLoop() {
         if ((long)(now - wifi_conn_deadline) < 0) break;
         found = WIFI_SCAN_FAILED;
       }
-      adaptive_extras::WifiScanHit hits[32];
-      static char hit_ssids[32][33];
+      adaptive_extras::WifiScanHit hits[8];
       int hit_count = 0;
       if (found > 0) {
-        for (int i = 0; i < found && hit_count < 32; i++) {
-          snprintf(hit_ssids[hit_count], sizeof(hit_ssids[hit_count]), "%s",
-                   WiFi.SSID(i).c_str());
-          hits[hit_count].ssid = hit_ssids[hit_count];
-          hits[hit_count].rssi_dbm = WiFi.RSSI(i);
-          hit_count++;
+        for (int i = 0; i < found && hit_count < 8; i++) {
+          String ssid = WiFi.SSID(i);
+          for (int slot = 0; slot < 4; slot++) {
+            if (wifi_net_ssid[slot][0] && ssid == wifi_net_ssid[slot]) {
+              hits[hit_count].ssid = wifi_net_ssid[slot];
+              hits[hit_count].rssi_dbm = WiFi.RSSI(i);
+              hit_count++;
+              break;
+            }
+          }
         }
       }
       WiFi.scanDelete();
