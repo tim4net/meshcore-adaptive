@@ -11,7 +11,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "v1.19.0-adaptive.19"
+#define FIRMWARE_VERSION "v1.19.0-adaptive.20"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
@@ -107,12 +107,14 @@ public:
   void handleCmdFrame(size_t len);
 
   void enterCLIRescue() override;
-  void savePrefs() override {
+  bool savePrefsChecked() {
     _prefs.node_lat = sensors.node_lat;
     _prefs.node_lon = sensors.node_lon;
-    _store->savePrefs(_prefs);
-    _prefs.clearDirty();
+    bool ok = _store->savePrefs(_prefs);
+    if (ok) _prefs.clearDirty();
+    return ok;
   }
+  void savePrefs() override { savePrefsChecked(); }
 
 protected:
   float getAirtimeBudgetFactor() const override;
@@ -224,6 +226,16 @@ private:
 
   void checkCLIRescueCmd();
   bool handleCommand(const char* text, uint32_t sender_timestamp, char* reply);
+  // Origin of the CLI command currently being handled. Sensitive
+  // commands (wifi clone, update administration) require Local: USB,
+  // BLE, hardware serial, or the serial rescue console. Network is
+  // the unauthenticated WiFi/Ethernet companion port; Remote is
+  // mesh-remote CLI. Defaults to Remote so any route that forgets to
+  // set it fails closed. sender_timestamp is NOT an origin signal:
+  // on the mesh route it is chosen by the remote sender.
+  enum class CliOrigin : uint8_t { Remote, Network, Local };
+  CliOrigin _cli_origin = CliOrigin::Remote;
+  bool cliIsLocal() const { return _cli_origin == CliOrigin::Local; }
   void checkSerialInterface();
   bool isValidClientRepeatFreq(uint32_t f) const;
 
@@ -261,6 +273,7 @@ private:
   int _wifi_clone_import_len = 0;  // accumulated import chars
   int _wifi_clone_import_parts = 0;  // expected part count, 0 = idle
   int _wifi_clone_import_next = 0;   // next expected part index (1-based)
+  unsigned long _wifi_clone_deadline_ms = 0;  // transfer state expiry
 #endif
   uint8_t app_target_ver;
   uint8_t *sign_data;

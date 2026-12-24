@@ -26,6 +26,11 @@ private:
 
   bool _enabled = false;
   RegisteredInterface _interfaces[MAX_INTERFACES] = {};
+  // Origin of the most recently received frame, for authorization of
+  // sensitive commands and for replying only to the requesting
+  // interface. NONE until the first frame arrives (fail closed).
+  InterfaceType _last_recv_type = InterfaceType::NONE;
+  BaseSerialInterface* _last_recv_instance = nullptr;
 
 public:
   bool addInterface(InterfaceType type, BaseSerialInterface* iface) {
@@ -57,6 +62,10 @@ public:
     for(int i = 0; i < MAX_INTERFACES; i++){
       if(_interfaces[i].instance == iface){
         _interfaces[i] = {};
+        if(_last_recv_instance == iface){
+          _last_recv_instance = nullptr;
+          _last_recv_type = InterfaceType::NONE;
+        }
         return true;
       }
     }
@@ -188,13 +197,31 @@ public:
       if(iface.instance && iface.instance->isEnabled()){
         size_t frameSize = iface.instance->checkRecvFrame(dest);
         if(frameSize > 0){
-          return frameSize; 
+          _last_recv_type = iface.type;
+          _last_recv_instance = iface.instance;
+          return frameSize;
         }
       }
     }
 
     // no frame received
     return 0;
+  }
+
+  // Local = physically proximate and (for BLE) PIN-authenticated.
+  // WiFi/Ethernet companion ports are unauthenticated: anyone on the
+  // LAN can connect, so they never count as local.
+  bool lastFrameFromLocalInterface() const override {
+    return _last_recv_type == InterfaceType::USB ||
+           _last_recv_type == InterfaceType::Bluetooth ||
+           _last_recv_type == InterfaceType::HardwareSerial;
+  }
+
+  size_t writeFrameToLastRecv(const uint8_t src[], size_t len) override {
+    if(!_enabled || len == 0 || _last_recv_instance == nullptr){
+      return 0;
+    }
+    return _last_recv_instance->writeFrame(src, len);
   }
 
 };

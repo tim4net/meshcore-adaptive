@@ -738,6 +738,11 @@ void MyMesh::onCLICommandRecv(const ContactInfo &from, mesh::Packet *pkt, uint32
                                const char *text, char* reply) {
   markConnectionActive(from); // in case this is from a server, and we have a connection
   if (from.isRemoteCLIAllowed()) {
+    // sender_timestamp is chosen by the remote sender; 0 is reserved
+    // as the local-CLI marker in older checks, so never let a mesh
+    // command present it. Origin gating is the real check.
+    if (sender_timestamp == 0) sender_timestamp = 1;
+    _cli_origin = CliOrigin::Remote;
     if (!handleCommand(text, sender_timestamp, reply)) {
       strcat(reply, "Unknown command");   // reply may have cmd prefix from 'text'
     }
@@ -1335,13 +1340,24 @@ void MyMesh::handleCmdFrame(size_t len) {
     text[tlen] = 0; // ensure null
 
     reply_buf[0] = 0;
+    _cli_origin = _serial->lastFrameFromLocalInterface()
+                      ? CliOrigin::Local
+                      : CliOrigin::Network;
     if (!handleCommand(text, 0, reply_buf)) {
-      strcat(reply_buf, "Unknown command");   // reply_buf may have cmd prefix from 'text'
+      // bounded append: reply may have cmd prefix from 'text'
+      int cur = strlen(reply_buf);
+      if (cur > (int)sizeof(reply_buf) - 1) cur = sizeof(reply_buf) - 1;
+      StrHelper::strncpy(reply_buf + cur, "Unknown command",
+                         sizeof(reply_buf) - cur);
     }
+    _cli_origin = CliOrigin::Remote;
     out_frame[0] = RESP_CODE_CLI_REPLY;
     int rlen = strlen(reply_buf);
+    if (rlen > MAX_FRAME_SIZE - 1) rlen = MAX_FRAME_SIZE - 1;
     memcpy(&out_frame[1], reply_buf, rlen);
-    _serial->writeFrame(out_frame, 1 + rlen);
+    // Reply only to the requesting interface: broadcasting would let a
+    // passive TCP client observe a USB/BLE session (e.g. clone parts).
+    _serial->writeFrameToLastRecv(out_frame, 1 + rlen);
   } else if (cmd_frame[0] == CMD_SEND_TXT_MSG && len >= 14) {
     int i = 1;
     uint8_t txt_type = cmd_frame[i++];
@@ -1744,15 +1760,26 @@ void MyMesh::handleCmdFrame(size_t len) {
     _serial->writeFrame(reply, i);
   } else if (cmd_frame[0] == CMD_EXPORT_PRIVATE_KEY) {
 #if ENABLE_PRIVATE_KEY_EXPORT
-    uint8_t reply[65];
-    reply[0] = RESP_CODE_PRIVATE_KEY;
-    self_id.writeTo(&reply[1], 64);
-    _serial->writeFrame(reply, 65);
+    // Never over the unauthenticated network companion port: anyone on
+    // the LAN could read the identity private key (and with it open
+    // sealed wifi clone blobs or impersonate this node).
+    if (!_serial->lastFrameFromLocalInterface()) {
+      writeDisabledFrame();
+    } else {
+      uint8_t reply[65];
+      reply[0] = RESP_CODE_PRIVATE_KEY;
+      self_id.writeTo(&reply[1], 64);
+      _serial->writeFrameToLastRecv(reply, 65);
+      memset(reply, 0, sizeof(reply));
+    }
 #else
     writeDisabledFrame();
 #endif
   } else if (cmd_frame[0] == CMD_IMPORT_PRIVATE_KEY && len >= 65) {
 #if ENABLE_PRIVATE_KEY_IMPORT
+    if (!_serial->lastFrameFromLocalInterface()) {
+      writeDisabledFrame();
+    } else
     if (!mesh::LocalIdentity::validatePrivateKey(&cmd_frame[1])) {
         writeErrFrame(ERR_CODE_ILLEGAL_ARG); // invalid key
     } else {
@@ -2423,7 +2450,19 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
 #if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE)
   // Signed firmware update over WiFi. CLI trigger plus opt-in docked
   // auto-check/auto-apply; never accepted from a mesh/channel message
-  // (any channel key holder must not push firmware to crew nodes).
+  // (any channel key holder must not push firmware to crew nodes) and
+  // never from the unauthenticated network companion port (a LAN peer
+  // must not replace the update trust root or trigger an install).
+  // "get update" stays readable from any route.
+  if (!cliIsLocal() &&
+      (memcmp(command, "set update.", 11) == 0 ||
+       strcmp(command, "update check") == 0 ||
+       strcmp(command, "update apply") == 0 ||
+       strcmp(command, "update apply force") == 0 ||
+       strcmp(command, "update rollback") == 0)) {
+    strcpy(reply, "Error: update administration is local CLI only");
+    return true;
+  }
   if (memcmp(command, "set update.url ", 15) == 0) {
     const char* v = &command[15];
     if (strcmp(v, "default") == 0 || strcmp(v, "-") == 0) {
@@ -2690,7 +2729,10 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     for (int i = 0; i < NodePrefs::kWifiSlots; i++) {
       const char* ssid = i == 0 ? _prefs.getWifiSSID() : _prefs.wifiSlotSsid(i);
       if (!ssid[0]) continue;
-      pos += sprintf(reply + pos, " [%d] %s pwd=%s", i + 1, ssid,
+      // SSID display truncated to 16 chars: four 32-char SSIDs would
+      // overflow reply_buf[166] (and the smaller mesh CLI reply).
+      // Worst case here is ~136 chars plus the optional CLI prefix.
+      pos += sprintf(reply + pos, " [%d] %.16s pwd=%s", i + 1, ssid,
                      _prefs.wifiSlotPwd(i)[0] ? "(set)" : "(open)");
     }
     return true;
@@ -2731,23 +2773,49 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   // Sealed wifi clone provisioning (see helpers/WifiCloneSeal.h). Export
   // seals all saved networks to the target identity pubkey; the host only
   // relays opaque base64 parts. Import opens on-device and applies slots
-  // as-is, leaving unlisted target slots untouched. Local CLI only:
-  // mesh-remote CLI (sender_timestamp != 0) is refused. The companion
-  // frame route (USB/BLE/TCP) and serial rescue pass timestamp 0, the
-  // same trust level as set wifi.pwd today.
+  // as-is, leaving unlisted target slots untouched.
+  // Local interfaces only (USB/BLE/hardware serial/serial rescue):
+  // export is a password-read primitive for whoever chooses the target
+  // key, so the unauthenticated TCP/Ethernet companion port and
+  // mesh-remote CLI are refused by origin, not by sender_timestamp
+  // (which a mesh sender controls). Transfer state expires after
+  // 5 minutes so a stale export cache or partial import cannot be
+  // picked up by a later session.
+  auto wifi_clone_local = [this, reply]() -> bool {
+    if (cliIsLocal()) return true;
+    strcpy(reply, "Error: wifi clone is USB/BLE/serial only");
+    return false;
+  };
+  auto wifi_clone_expired = [this]() -> bool {
+    return (long)(millis() - _wifi_clone_deadline_ms) > 0;
+  };
+  auto parse_part_num = [](const char* s, const char** end) -> int {
+    if (*s < '0' || *s > '9') return -1;
+    int v = 0, n = 0;
+    while (*s >= '0' && *s <= '9' && n < 3) { v = v * 10 + (*s - '0'); s++; n++; }
+    if (*s >= '0' && *s <= '9') return -1;  // too many digits
+    *end = s;
+    return v;
+  };
   if (strcmp(command, "get wifi.clone_pubkey") == 0) {
+    if (!wifi_clone_local()) return true;
     strcpy(reply, "> ");
     mesh::Utils::toHex(reply + 2, self_id.pub_key, PUB_KEY_SIZE);
     return true;
   }
   if (memcmp(command, "get wifi.export ", 16) == 0) {
-    if (sender_timestamp != 0) {
-      strcpy(reply, "Error: wifi clone is local CLI only");
-      return true;
-    }
+    if (!wifi_clone_local()) return true;
     const char* hex = command + 16;
     uint8_t target_pub[PUB_KEY_SIZE];
-    if (strlen(hex) != PUB_KEY_SIZE * 2 ||
+    bool hex_ok = strlen(hex) == PUB_KEY_SIZE * 2;
+    if (hex_ok) {
+      // fromHex maps non-hex chars to 0, so validate explicitly: a
+      // typo must not silently seal to a different (possibly
+      // small-order, anyone-can-open) key.
+      for (int i = 0; i < PUB_KEY_SIZE * 2; i++)
+        if (!mesh::Utils::isHexChar(hex[i])) hex_ok = false;
+    }
+    if (!hex_ok ||
         !mesh::Utils::fromHex(target_pub, PUB_KEY_SIZE, hex) ||
         memcmp(target_pub, self_id.pub_key, PUB_KEY_SIZE) == 0) {
       strcpy(reply, "Error: expected target clone_pubkey (64 hex, not own)");
@@ -2760,7 +2828,10 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     payload = wifi_clone::Payload();
     payload.wifi_enabled = _prefs.wifi_enabled;
     for (int i = 0; i < NodePrefs::kWifiSlots; i++) {
-      const char* ssid = i == 0 ? _prefs.getWifiSSID() : _prefs.wifiSlotSsid(i);
+      // Saved slots only: getWifiSSID() falls back to the build-time
+      // WIFI_SSID placeholder, which paired with the saved slot-1
+      // password would export a bogus open network over the target.
+      const char* ssid = _prefs.wifiSlotSsid(i);
       if (!ssid[0]) continue;
       wifi_clone::Network& net = payload.nets[payload.count++];
       net.slot = i;
@@ -2774,12 +2845,24 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     }
     uint8_t shared[PUB_KEY_SIZE];
     self_id.calcSharedSecret(shared, target_pub);
+    if (wifi_clone::isZeroSecret(shared)) {
+      // Small-order target key: shared secret is known to everyone.
+      wifi_clone::wipe(shared, sizeof(shared));
+      wifi_clone::wipe(&payload, sizeof(payload));
+      strcpy(reply, "Error: invalid target clone_pubkey");
+      return true;
+    }
     uint8_t salt[wifi_clone::kSaltLen];
 #if defined(ESP_PLATFORM)
     esp_fill_random(salt, sizeof(salt));
 #else
     getRNG()->random(salt, sizeof(salt));
 #endif
+    // Salt uniqueness must not rest on RNG quality alone (ESP32 RNG is
+    // pseudo-random with RF off): mix in a persistent export counter.
+    _prefs.wifi_clone_ctr++;
+    wifi_clone::mixCounterIntoSalt(salt, _prefs.wifi_clone_ctr);
+    savePrefs();  // persist counter; RNG remains the primary source
     int networks = payload.count;
     int blob_len = wifi_clone::seal(shared, self_id.pub_key, target_pub, salt,
                                     payload, blob, sizeof(blob));
@@ -2795,6 +2878,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     wifi_clone::wipe(blob, sizeof(blob));
     _wifi_clone_import_parts = 0;  // export supersedes any partial import
     _wifi_clone_import_len = 0;
+    _wifi_clone_deadline_ms = millis() + 5UL * 60UL * 1000UL;
     int parts = (_wifi_clone_b64_len + wifi_clone::kChunkB64 - 1) /
                 wifi_clone::kChunkB64;
     sprintf(reply, "> wifi.export parts=%d bytes=%d networks=%d enabled=%d",
@@ -2802,14 +2886,18 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
   if (memcmp(command, "get wifi.export.part ", 21) == 0) {
-    if (sender_timestamp != 0) {
-      strcpy(reply, "Error: wifi clone is local CLI only");
-      return true;
-    }
-    int part = atoi(command + 21);
+    if (!wifi_clone_local()) return true;
+    const char* num_end = nullptr;
+    int part = parse_part_num(command + 21, &num_end);
+    if (part < 0 || *num_end != 0) part = 0;
     int parts = (_wifi_clone_b64_len + wifi_clone::kChunkB64 - 1) /
                 wifi_clone::kChunkB64;
-    if (_wifi_clone_b64_len == 0 || part < 1 || part > parts) {
+    if (_wifi_clone_b64_len == 0 || wifi_clone_expired() ||
+        part < 1 || part > parts) {
+      if (wifi_clone_expired()) {
+        _wifi_clone_b64_len = 0;
+        wifi_clone::wipe(_wifi_clone_b64, sizeof(_wifi_clone_b64));
+      }
       strcpy(reply, "Error: no wifi export cached (run get wifi.export first)");
       return true;
     }
@@ -2822,23 +2910,25 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
   if (strcmp(command, "set wifi.import.reset") == 0) {
+    if (!wifi_clone_local()) return true;
     _wifi_clone_import_parts = 0;
     _wifi_clone_import_len = 0;
     _wifi_clone_import_next = 0;
+    wifi_clone::wipe(_wifi_clone_b64, sizeof(_wifi_clone_b64));
+    _wifi_clone_b64_len = 0;
     strcpy(reply, "> wifi.import reset");
     return true;
   }
   if (memcmp(command, "set wifi.import ", 16) == 0) {
-    if (sender_timestamp != 0) {
-      strcpy(reply, "Error: wifi clone is local CLI only");
-      return true;
-    }
+    if (!wifi_clone_local()) return true;
     // "set wifi.import <part>/<parts> <base64 chunk>", parts in order.
     const char* arg = command + 16;
-    char* slash = nullptr;
-    long part = strtol(arg, &slash, 10);
-    char* space = nullptr;
-    long parts = (slash && *slash == '/') ? strtol(slash + 1, &space, 10) : 0;
+    const char* slash = nullptr;
+    int part = parse_part_num(arg, &slash);
+    const char* space = nullptr;
+    int parts = (part >= 0 && slash && *slash == '/')
+                    ? parse_part_num(slash + 1, &space)
+                    : -1;
     if (!space || *space != ' ' || part < 1 || parts < 1 ||
         parts > wifi_clone::kMaxParts || part > parts) {
       strcpy(reply, "Error: expected set wifi.import <part>/<parts> <chunk>");
@@ -2852,10 +2942,12 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
       _wifi_clone_import_next = 1;
     }
     if (parts != _wifi_clone_import_parts || part != _wifi_clone_import_next ||
+        (part > 1 && wifi_clone_expired()) ||
         chunk_len < 1 || chunk_len > wifi_clone::kChunkB64 ||
         _wifi_clone_import_len + chunk_len > wifi_clone::kMaxB64) {
       _wifi_clone_import_parts = 0;
       _wifi_clone_import_len = 0;
+      wifi_clone::wipe(_wifi_clone_b64, sizeof(_wifi_clone_b64));
       strcpy(reply, "Error: wifi.import part out of order (restart at 1)");
       return true;
     }
@@ -2864,8 +2956,9 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     _wifi_clone_b64[_wifi_clone_import_len] = 0;
     _wifi_clone_b64_len = 0;  // import buffer reuse kills export cache
     _wifi_clone_import_next++;
+    _wifi_clone_deadline_ms = millis() + 5UL * 60UL * 1000UL;
     if (part < parts) {
-      sprintf(reply, "> wifi.import part %ld/%ld ok", part, parts);
+      sprintf(reply, "> wifi.import part %d/%d ok", part, parts);
       return true;
     }
     _wifi_clone_import_parts = 0;
@@ -2874,6 +2967,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     int blob_len = wifi_clone::b64Decode(_wifi_clone_b64, _wifi_clone_import_len,
                                          blob, sizeof(blob));
     _wifi_clone_import_len = 0;
+    wifi_clone::wipe(_wifi_clone_b64, sizeof(_wifi_clone_b64));
     if (blob_len < wifi_clone::kHeaderLen + wifi_clone::kTagLen + 3) {
       wifi_clone::wipe(blob, sizeof(blob));
       strcpy(reply, "Error: wifi.import bad base64");
@@ -2881,17 +2975,20 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     }
     char hash_hex[33];
     wifi_clone::blobHashHex(blob, blob_len, hash_hex);
-    if (strcmp(hash_hex, _prefs.wifi_clone_last) == 0) {
+    if (wifi_clone::fingerprintSeen(_prefs.wifi_clone_last, hash_hex)) {
       wifi_clone::wipe(blob, sizeof(blob));
-      strcpy(reply, "Error: wifi.import replay of last blob (re-export for a fresh one)");
+      strcpy(reply, "Error: wifi.import replay of a recent blob (re-export for a fresh one)");
       return true;
     }
-    // Source pubkey rides in the blob header (bytes 4..35); ECDH against it
-    // both derives the key and authenticates the source identity.
+    // Source pubkey rides in the blob header (bytes 4..35). ECDH against
+    // it derives the key; it does not prove the blob came from the
+    // intended source (anyone can seal to this device), so the reply
+    // carries the source fingerprint for the operator to compare.
     uint8_t shared[PUB_KEY_SIZE];
+    uint8_t src_pub[PUB_KEY_SIZE];
     self_id.calcSharedSecret(shared, blob + 4);
     bool ok = wifi_clone::open(shared, self_id.pub_key, blob, blob_len,
-                               payload, nullptr);
+                               payload, src_pub);
     wifi_clone::wipe(shared, sizeof(shared));
     wifi_clone::wipe(blob, sizeof(blob));
     if (!ok) {
@@ -2908,11 +3005,22 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
       spos += sprintf(slots + spos, "%s%d", i ? "," : "", net.slot + 1);
     }
     _prefs.wifi_enabled = payload.wifi_enabled;
-    StrHelper::strncpy(_prefs.wifi_clone_last, hash_hex,
-                       sizeof(_prefs.wifi_clone_last));
-    savePrefs();
-    sprintf(reply, "> wifi.import ok networks=%d slots=%s enabled=%d",
-            payload.count, slots, _prefs.wifi_enabled);
+    wifi_clone::fingerprintRemember(_prefs.wifi_clone_last,
+                                    sizeof(_prefs.wifi_clone_last), hash_hex);
+    bool saved = savePrefsChecked();
+    char src_hex[9];
+    mesh::Utils::toHex(src_hex, src_pub, 4);
+    src_hex[8] = 0;
+    if (saved) {
+      sprintf(reply, "> wifi.import ok networks=%d slots=%s enabled=%d src=%s",
+              payload.count, slots, _prefs.wifi_enabled, src_hex);
+    } else {
+      // Applied in RAM but not persisted: say so instead of ok, or the
+      // networks (and replay fingerprint) silently vanish on reboot.
+      sprintf(reply,
+              "Error: wifi.import applied but prefs save failed slots=%s src=%s",
+              slots, src_hex);
+    }
     wifi_clone::wipe(&payload, sizeof(payload));
     return true;
   }
@@ -3150,7 +3258,10 @@ void MyMesh::checkCLIRescueCmd() {
     cli_command[len - 1] = 0;  // replace newline with C string null terminator
 
     reply_buf[0] = 0;
-    if (handleCommand(cli_command, 0, reply_buf)) {
+    _cli_origin = CliOrigin::Local;  // serial rescue console is physical access
+    bool cli_handled = handleCommand(cli_command, 0, reply_buf);
+    _cli_origin = CliOrigin::Remote;
+    if (cli_handled) {
       // command was handled, print reply output
       Serial.print("  "); Serial.print(reply_buf); Serial.println();
     } else if (strcmp(cli_command, "rebuild") == 0) {

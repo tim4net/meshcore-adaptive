@@ -76,4 +76,10 @@ void ed25519_key_exchange(unsigned char *shared_secret, const unsigned char *pub
     fe_invert(z2, z2);
     fe_mul(x2, x2, z2);
     fe_tobytes(shared_secret, x2);
+
+    /* wipe the clamped private scalar copy */
+    {
+        volatile unsigned char *p = e;
+        for (i = 0; i < 32; ++i) p[i] = 0;
+    }
 }

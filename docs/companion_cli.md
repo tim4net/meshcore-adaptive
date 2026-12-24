@@ -500,16 +500,18 @@ if old firmware re-saves prefs).
 
 ---
 
-#### Sealed clone provisioning (since adaptive.19)
+#### Sealed clone provisioning (since adaptive.19, hardened adaptive.20)
 
 Copy saved networks from one device to another without the password ever
 appearing in plaintext off-device. The source seals all saved networks
 (slots preserved, plus `wifi.enabled`) to the target's MeshCore identity
 public key (X25519 ECDH via the existing identity keys, ChaCha20 +
 HMAC-SHA-256 encrypt-then-MAC; see `src/helpers/WifiCloneSeal.h`). The
-host only relays opaque base64 parts between the two USB/BLE/TCP CLI
-sessions. Import writes the carried slots and leaves the target's other
-slots untouched; clearing a slot on the source does not propagate.
+host only relays opaque base64 parts between the two local CLI sessions
+(USB, BLE, or the serial rescue console). Import writes the carried
+slots and leaves the target's other slots untouched; clearing a slot on
+the source does not propagate. Build-time placeholder credentials are
+not exported; only saved slots are.
 
 **Flow** (source = device that has the networks, target = new device):
 
@@ -519,25 +521,36 @@ slots untouched; clearing a slot on the source does not propagate.
 3. Source: `get wifi.export.part <i>` for `i` = 1..n → `> <i>/<n> <chunk>`
 4. Target: `set wifi.import <i>/<n> <chunk>` for each part, in order →
    `> wifi.import part <i>/<n> ok`, finally
-   `> wifi.import ok networks=<c> slots=<list> enabled=<e>`
+   `> wifi.import ok networks=<c> slots=<list> enabled=<e> src=<8 hex>`
    (`set wifi.import.reset` abandons a partial import; starting again at
-   part 1 also restarts.)
-5. Verify on target: `get wifi.networks`, then `get wifi.status`.
+   part 1 also restarts. Transfer state expires after 5 minutes.)
+5. Verify on target: `get wifi.networks`, then `get wifi.status`. Check
+   the import reply's `src=` prefix matches the first 8 hex chars of
+   the source device's `get wifi.clone_pubkey`.
 
 A typical single network is 2 parts; the worst case (4 full slots) is 6.
 Parts are 120 base64 chars so each line fits the companion frame and the
-serial rescue console.
+serial rescue console. The WiFi-only build has no USB/BLE companion
+interface, so on that build clone commands work only via the serial
+rescue console.
 
-**Security notes:** export/import are local CLI only — mesh-remote CLI is
-refused; the companion frame route (USB/BLE/TCP) has the same trust level
-as `set wifi.pwd`. Anyone who can run local CLI on the source can export
-to a device they control, so treat physical/USB access as provisioning
-authority. Blobs are authenticated (only the named source identity could
-have sealed one for this target) but have no forward secrecy: later
-compromise of either identity private key opens captured blobs, so do not
-archive them. Exact replay of the last imported blob is rejected
-(re-export mints a fresh blob); replaying an older blob after a newer
-import is not detected — another reason not to keep blobs around.
+**Security notes:** clone commands are refused on the unauthenticated
+TCP/Ethernet companion port and on mesh-remote CLI (since adaptive.20;
+adaptive.19 wrongly allowed both, so do not use .19 clone export on an
+untrusted LAN). Anyone who can run local CLI on the source can export
+to a device they control, and a host that substitutes its own public
+key in step 1 receives the passwords — treat physical/USB/BLE access
+and the relaying host as provisioning authority, and verify the target
+key out of band when the host is not fully trusted. A blob's tag proves
+it was sealed by whoever holds the key named in the blob, but anyone
+can generate a keypair and seal to a target, so compare the `src=`
+fingerprint as above. There is no forward secrecy: later compromise of
+either identity private key opens captured blobs, so do not archive
+them. Exact replay of any of the last few imported blobs is rejected
+(re-export mints a fresh blob); replay protection is lost if prefs are
+reset or older firmware re-saves prefs and drops the fingerprint key.
+Importing `enabled=1` also enables WiFi on the target (on BLE builds
+that means the TCP companion port appears while docked on power).
 
 ---
 

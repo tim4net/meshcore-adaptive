@@ -223,6 +223,137 @@ TEST(WifiClone, RejectsBadPayloads) {
   EXPECT_EQ(0, seal(f.shared, f.src, f.dst, f.salt, p, blob, sizeof(blob)));
 }
 
+TEST(WifiClonePrimitives, Sha256PaddingBoundaries) {
+  // Lengths around the 55/56/64-byte padding edge; data[i] = i*7+3.
+  const struct { int n; const char* hex; } cases[] = {
+      {0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+      {55, "e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b"},
+      {56, "4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27"},
+      {63, "81c80242132f230c3bd41b3e63bbcff16107339549214a99614ff26664625055"},
+      {64, "39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241"},
+      {65, "aacca6ff74fdbb296d165a45cecfa04e5127bc008770fbbdd48006f2d2fae95e"},
+      {119, "9ce7368e4daf32341631b492e80359dc9f594b48453cd0dd5bf0b19279cc177e"},
+  };
+  for (const auto& c : cases) {
+    uint8_t data[119];
+    for (int i = 0; i < c.n; i++) data[i] = uint8_t(i * 7 + 3);
+    uint8_t h[32];
+    detail::sha256(h, data, c.n);
+    char hex[65];
+    for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", h[i]);
+    EXPECT_STREQ(c.hex, hex) << "len " << c.n;
+  }
+}
+
+TEST(WifiClonePrimitives, ChaCha20MultiBlockNonzeroNonce) {
+  // Cross-checked against OpenSSL chacha20, key 00..1f, nonce 00..0b,
+  // counter 0, 200 zero bytes (spans 4 blocks; catches counter errors
+  // a single-block vector cannot).
+  uint8_t key[32], nonce[12], data[200] = {0};
+  for (int i = 0; i < 32; i++) key[i] = uint8_t(i);
+  for (int i = 0; i < 12; i++) nonce[i] = uint8_t(i);
+  detail::chacha20Xor(key, nonce, data, sizeof(data));
+  char hex[401];
+  for (int i = 0; i < 200; i++) sprintf(hex + i * 2, "%02x", data[i]);
+  EXPECT_STREQ(
+      "103af111c18b549d39248fb07d60c29a95d1db88d892f7b4af709a5fd47a9e4bd"
+      "5ff9a658dd52c708bef1f0f622b3747040fa3551300b1f293150a88620d5fed89"
+      "fb08002917a540b7833ff3981d0e63c970b2e75174adb9e6972fc575c0a63cec8"
+      "02cf3e61eb198373276d865948f237e84a974fd28b89b12b8d907904f9ed67978"
+      "bccde5142ce9c4164dbc187cdcf1dade47326f6af03e0e57f00ed87d02bf4dde6"
+      "cf3f7d927f4b15bf3b7a291b780e96f5638895d40f84f6d34df793fbf46a166c"
+      "3bda933df6c",
+      hex);
+}
+
+TEST(WifiClone, ZeroSharedSecretRejectedBothDirections) {
+  // Small-order peer pubkey => all-zero ECDH secret, known to everyone.
+  Fixture f;
+  uint8_t zero[32] = {0};
+  uint8_t blob[kMaxBlob];
+  EXPECT_EQ(0, seal(zero, f.src, f.dst, f.salt, f.sample(), blob, sizeof(blob)));
+  int n = seal(f.shared, f.src, f.dst, f.salt, f.sample(), blob, sizeof(blob));
+  ASSERT_GT(n, 0);
+  Payload out;
+  EXPECT_FALSE(open(zero, f.dst, blob, n, out, nullptr));
+  EXPECT_TRUE(isZeroSecret(zero));
+  EXPECT_FALSE(isZeroSecret(f.shared));
+}
+
+TEST(WifiClone, SealRejectsControlCharsLikeOpen) {
+  Fixture f;
+  uint8_t blob[kMaxBlob];
+  Payload p = f.sample();
+  p.nets[0].ssid[3] = 0x01;
+  EXPECT_EQ(0, seal(f.shared, f.src, f.dst, f.salt, p, blob, sizeof(blob)));
+  p = f.sample();
+  p.nets[0].pwd[2] = 0x1f;
+  EXPECT_EQ(0, seal(f.shared, f.src, f.dst, f.salt, p, blob, sizeof(blob)));
+}
+
+TEST(WifiClone, TamperEveryByteFails) {
+  Fixture f;
+  uint8_t blob[kMaxBlob];
+  int n = seal(f.shared, f.src, f.dst, f.salt, f.sample(), blob, sizeof(blob));
+  ASSERT_GT(n, 0);
+  for (int spot = 0; spot < n; spot++) {
+    uint8_t bad[kMaxBlob];
+    memcpy(bad, blob, n);
+    bad[spot] ^= 0x40;
+    Payload out;
+    EXPECT_FALSE(open(f.shared, f.dst, bad, n, out, nullptr)) << "spot " << spot;
+  }
+}
+
+TEST(WifiClone, FingerprintRingRemembersRecentBlobs) {
+  char ring[kFingerprintRingChars + 1] = {0};
+  char hashes[10][33];
+  for (int i = 0; i < 10; i++) {
+    memset(hashes[i], 'a' + i, 32);
+    hashes[i][32] = 0;
+  }
+  // Legacy single-fingerprint prefs value loads as a ring of one.
+  strcpy(ring, hashes[0]);
+  EXPECT_TRUE(fingerprintSeen(ring, hashes[0]));
+  EXPECT_FALSE(fingerprintSeen(ring, hashes[1]));
+  for (int i = 1; i < 10; i++)
+    fingerprintRemember(ring, sizeof(ring), hashes[i]);
+  EXPECT_EQ(kFingerprintRing * 32, int(strlen(ring)));
+  for (int i = 2; i < 10; i++) EXPECT_TRUE(fingerprintSeen(ring, hashes[i]));
+  EXPECT_FALSE(fingerprintSeen(ring, hashes[0]));  // aged out
+  EXPECT_FALSE(fingerprintSeen(ring, hashes[1]));
+  // A, B, A replay is caught while both are in the ring.
+  char ring2[kFingerprintRingChars + 1] = {0};
+  fingerprintRemember(ring2, sizeof(ring2), hashes[0]);
+  fingerprintRemember(ring2, sizeof(ring2), hashes[1]);
+  EXPECT_TRUE(fingerprintSeen(ring2, hashes[0]));
+}
+
+TEST(WifiClone, SaltCounterMixGuaranteesUniqueness) {
+  // Even if the RNG repeats exactly, consecutive counters give
+  // different salts (and therefore different keys/nonces).
+  uint8_t a[kSaltLen], b[kSaltLen];
+  memset(a, 0x5a, sizeof(a));
+  memcpy(b, a, sizeof(b));
+  mixCounterIntoSalt(a, 41);
+  mixCounterIntoSalt(b, 42);
+  EXPECT_NE(0, memcmp(a, b, kSaltLen));
+  uint8_t c[kSaltLen];
+  memset(c, 0x5a, sizeof(c));
+  mixCounterIntoSalt(c, 41 + 256);  // differs in byte 1, not just byte 0
+  EXPECT_NE(0, memcmp(a, c, kSaltLen));
+}
+
+TEST(WifiClone, Base64RejectsNonCanonicalTrailingBits) {
+  uint8_t dec[8];
+  // "AB==" has nonzero unused bits in B; canonical form is "AA==".
+  EXPECT_EQ(0, b64Decode("AB==", 4, dec, sizeof(dec)));
+  EXPECT_EQ(1, b64Decode("AA==", 4, dec, sizeof(dec)));
+  // "AAB=" nonzero unused bits in B; canonical is "AAA=".
+  EXPECT_EQ(0, b64Decode("AAB=", 4, dec, sizeof(dec)));
+  EXPECT_EQ(2, b64Decode("AAA=", 4, dec, sizeof(dec)));
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

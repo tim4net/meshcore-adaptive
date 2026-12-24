@@ -35,9 +35,21 @@
 //
 // Replay: a captured blob re-imported to the same target would re-apply the
 // same credentials (possibly reverting a later change). The CLI layer
-// records the hash of the last imported blob in prefs and rejects an exact
-// replay; re-exporting produces a fresh salt and a new blob, so legitimate
-// re-provisioning still works.
+// records the fingerprints of the last few imported blobs in prefs and
+// rejects an exact replay; re-exporting produces a fresh salt and a new
+// blob, so legitimate re-provisioning still works. A prefs reset or a
+// downgrade to firmware that drops the fingerprint key on save loses
+// this guard (documented residual).
+//
+// Source authentication is weak by construction: the tag proves the blob
+// was sealed by whoever holds the private key matching the source pubkey
+// in the header, but that pubkey is chosen by the sealer and anyone can
+// generate a keypair and seal to a target (its pubkey is public). Import
+// therefore reports the source fingerprint for the operator to compare
+// against the intended source device; it does not by itself prove the
+// blob came from that device. The CLI layer additionally restricts
+// export/import to local interfaces (USB/BLE/serial), never the
+// unauthenticated TCP/Ethernet companion port or mesh-remote CLI.
 
 #include <cstddef>
 #include <cstdint>
@@ -123,6 +135,7 @@ struct Sha256 {
       hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
     }
     h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    wipe(w, sizeof(w));
   }
   void update(const uint8_t* p, size_t n) {
     len += n;
@@ -211,9 +224,11 @@ inline void chacha20Xor(const uint8_t key[32], const uint8_t nonce[12],
     if (take > 64) take = 64;
     for (size_t i = 0; i < take; i++) data[off + i] ^= ks[i];
     wipe(ks, sizeof(ks));
+    wipe(w, sizeof(w));
     off += take;
     st[12]++;
   }
+  wipe(st, sizeof(st));  // st holds the raw encryption key
 }
 
 inline void deriveKey(uint8_t out[32], const char* domain,
@@ -236,12 +251,33 @@ inline bool ctEqual(const uint8_t* a, const uint8_t* b, size_t n) {
 
 }  // namespace detail
 
+// An all-zero shared secret means the peer public key was a small-order
+// point (e.g. all-zero or identity encoding): the ECDH result is then
+// known to everyone and the blob would be decryptable by any captor.
+// Reject it in both directions (RFC 7748 contributory-behaviour check).
+inline bool isZeroSecret(const uint8_t shared[32]) {
+  uint8_t acc = 0;
+  for (int i = 0; i < 32; i++) acc |= shared[i];
+  return acc == 0;
+}
+
+// Mix a persistent, monotonically increasing export counter into a
+// random salt. Salt uniqueness is load-bearing (static-static ECDH: a
+// repeated salt reuses the ChaCha20 key+nonce), and the ESP32 hardware
+// RNG is only pseudo-random when the RF subsystem is off, so uniqueness
+// must not rest on the RNG alone.
+inline void mixCounterIntoSalt(uint8_t salt[kSaltLen], uint32_t counter) {
+  for (int i = 0; i < 4; i++) salt[i] ^= uint8_t(counter >> (8 * i));
+  salt[4] ^= uint8_t(counter >> 24) ^ 0xA5;  // spread high byte further
+}
+
 // Seal `payload` to the target. `shared` is the ECDH shared secret between
 // source and target identities; `salt` must be fresh random per export
 // (uniqueness, not secrecy). Returns blob length, or 0 on bad input.
 inline int seal(const uint8_t shared[32], const uint8_t src_pub[kPubKeyLen],
                 const uint8_t dst_pub[kPubKeyLen], const uint8_t salt[kSaltLen],
                 const Payload& payload, uint8_t* out, int out_cap) {
+  if (isZeroSecret(shared)) return 0;
   if (payload.count < 1 || payload.count > kMaxSlots) return 0;
   uint8_t plain[kMaxPlain];
   int plen = 0;
@@ -258,6 +294,12 @@ inline int seal(const uint8_t shared[32], const uint8_t src_pub[kPubKeyLen],
       wipe(plain, sizeof(plain));
       return 0;
     }
+    // Same control-char rule open() enforces, checked here so export
+    // fails clearly instead of minting a blob import always rejects.
+    for (size_t j = 0; j < slen; j++)
+      if (uint8_t(net.ssid[j]) < 0x20) { wipe(plain, sizeof(plain)); return 0; }
+    for (size_t j = 0; j < pwlen; j++)
+      if (uint8_t(net.pwd[j]) < 0x20) { wipe(plain, sizeof(plain)); return 0; }
     seen_slots |= 1 << net.slot;
     plain[plen++] = net.slot;
     plain[plen++] = uint8_t(slen);
@@ -291,6 +333,7 @@ inline int seal(const uint8_t shared[32], const uint8_t src_pub[kPubKeyLen],
 inline bool open(const uint8_t shared[32], const uint8_t dst_pub[kPubKeyLen],
                  const uint8_t* blob, int blob_len, Payload& payload,
                  uint8_t src_pub_out[kPubKeyLen]) {
+  if (isZeroSecret(shared)) return false;
   if (blob_len < kHeaderLen + 3 + kTagLen || blob_len > kMaxBlob) return false;
   if (memcmp(blob, "WCL1", 4) != 0) return false;
   const uint8_t* src_pub = blob + 4;
@@ -359,6 +402,41 @@ inline void blobHashHex(const uint8_t* blob, int blob_len, char out[33]) {
   out[32] = 0;
 }
 
+// Replay fingerprint ring: the prefs value is up to kFingerprintRing
+// concatenated 32-char hex fingerprints, newest first. A single stored
+// fingerprint (the original format) is a valid ring of one, so prefs
+// written by older firmware migrate without conversion.
+constexpr int kFingerprintRing = 8;
+constexpr int kFingerprintRingChars = kFingerprintRing * 32;
+
+inline bool fingerprintSeen(const char* ring, const char hash_hex[33]) {
+  if (!ring) return false;
+  size_t len = strlen(ring);
+  for (size_t off = 0; off + 32 <= len; off += 32)
+    if (memcmp(ring + off, hash_hex, 32) == 0) return true;
+  return false;
+}
+
+// Prepend hash_hex to the ring in `ring` (capacity ring_cap incl. NUL),
+// dropping the oldest entries past kFingerprintRing.
+inline void fingerprintRemember(char* ring, int ring_cap,
+                                const char hash_hex[33]) {
+  char next[kFingerprintRingChars + 1];
+  memcpy(next, hash_hex, 32);
+  int keep = 0;
+  if (ring) {
+    size_t len = strlen(ring);
+    keep = int(len / 32) * 32;  // whole fingerprints only
+    if (keep > (kFingerprintRing - 1) * 32) keep = (kFingerprintRing - 1) * 32;
+    memcpy(next + 32, ring, keep);
+  }
+  int total = 32 + keep;
+  if (total > ring_cap - 1) total = (ring_cap - 1) / 32 * 32;
+  memcpy(ring, next, total);
+  ring[total] = 0;
+  wipe(next, sizeof(next));
+}
+
 // --- base64 (standard alphabet, padded, strict decode) ---
 inline int b64Encode(const uint8_t* in, int in_len, char* out, int out_cap) {
   static const char* alpha =
@@ -414,6 +492,10 @@ inline int b64Decode(const char* in, int in_len, uint8_t* out, int out_cap) {
         if (v[j] < 0) return 0;
       }
     }
+    // Canonical encoding only: unused trailing bits must be zero, so a
+    // blob has exactly one base64 spelling.
+    if (i + 4 == in_len && pad == 1 && (v[2] & 0x03)) return 0;
+    if (i + 4 == in_len && pad == 2 && (v[1] & 0x0F)) return 0;
     uint32_t t = (uint32_t(v[0]) << 18) | (uint32_t(v[1]) << 12) |
                  (uint32_t(v[2]) << 6) | uint32_t(v[3]);
     if (o < out_len) out[o++] = uint8_t(t >> 16);
