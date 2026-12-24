@@ -123,7 +123,7 @@ static bool fetchManifest(const Config& cfg, fwupdate::Manifest& m,
   // BLE+WiFi+TLS exhausts internal heap mid-download (esp-aes alloc
   // failure). Applying reboots anyway; drop BLE to free its heap.
   // On failure BLE stays down until next reboot; mesh/WiFi continue.
-  BLEDevice::deinit(true);
+  BLEDevice::deinit(false);  // true crashes: mem already released
 #endif
   HttpGet hg;
   HTTPClient& http = hg.http;
@@ -220,7 +220,7 @@ static bool applyLocked(const Config& cfg, bool force, char* reply, int reply_si
   // BLE+WiFi+TLS exhausts internal heap mid-download (esp-aes alloc
   // failure). Applying reboots anyway; drop BLE to free its heap.
   // On failure BLE stays down until next reboot; mesh/WiFi continue.
-  BLEDevice::deinit(true);
+  BLEDevice::deinit(false);  // true crashes: mem already released
 #endif
   HttpGet hg;
   HTTPClient& http = hg.http;
