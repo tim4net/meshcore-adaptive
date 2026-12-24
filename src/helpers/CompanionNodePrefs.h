@@ -67,8 +67,11 @@ public:
   uint8_t sos_max_bursts = 36;    // SOS beacon burst cap, then auto-disarm
   uint32_t muted_channel_mask_lo = 0;  // slots 0-31: no device notify / app push tickle
   uint32_t muted_channel_mask_hi = 0;  // slots 32-63
+  uint16_t advert_interval_mins = 0;   // opt-in zero-hop advert heartbeat, 0=off
+  char update_url[129] = {0};          // signed firmware manifest URL (LAN)
+  char update_pubkey_hex[65] = {0};    // Ed25519 update signing public key
   float adc_multiplier = 0;   // battery ADC multiplier, 0 = board default
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
   #ifndef WIFI_SSID
     #define WIFI_SSID ""
   #endif
@@ -265,6 +268,9 @@ private:
       def("sos_max", _parent->sos_max_bursts);
       def("mute_ch_lo", _parent->muted_channel_mask_lo);
       def("mute_ch_hi", _parent->muted_channel_mask_hi);
+      def("adv_int_m", _parent->advert_interval_mins);
+      def("upd_url", _parent->update_url, sizeof(_parent->update_url));
+      def("upd_pk", _parent->update_pubkey_hex, sizeof(_parent->update_pubkey_hex));
       def("adc_mult", _parent->adc_multiplier);
     }
   public:
@@ -274,7 +280,7 @@ private:
 
   DynamicConfigSerializer custom;
 
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
   class WiFiPrefs : public ConfigSerializer {
     NodePrefs* _parent;
   protected:
@@ -323,7 +329,7 @@ protected:
     def("repeat", repeat);
     def("comp", companion);
     def("custom", custom);
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
     def("wifi", wifi);
 #endif
 #ifdef DISPLAY_CLASS
@@ -332,7 +338,7 @@ protected:
   }
 public:
   NodePrefs() : radio(this), gps(this), companion(this), custom(&radio)
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
     , wifi(this)
 #endif
 #ifdef DISPLAY_CLASS

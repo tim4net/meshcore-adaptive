@@ -11,7 +11,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "v1.19.0"
+#define FIRMWARE_VERSION "v1.19.0-adaptive.3"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
@@ -274,6 +274,7 @@ private:
   // Lost-radio SOS beacon: armed state is volatile by design (never
   // persisted, so a reboot or battery swap cannot restart a beacon).
   adaptive_extras::SosBeacon _sos;
+  unsigned long _next_advert_ms = 0;  // opt-in advert heartbeat schedule
   bool armSos();        // validates private quick channel; false = refused
   void sendSosBeacon();
   unsigned long _last_adaptive_send_ms = 0;

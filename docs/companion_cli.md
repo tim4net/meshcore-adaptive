@@ -625,3 +625,19 @@ Only has an effect when `ui.auto_off_blank` is enabled. If the message preview s
 
 **Note:**
 Forcing full refresh helps revives the screen when some tearing appears (under certain environmental conditions). If you see some tearing appearing, you can force full refresh on your screen manually by double clicking the backlight button. If tearing reappears often, use this setting to force full refresh every `value` partial refreshes.
+---
+
+### Firmware update (ESP32, signed, WiFi)
+
+Explicit CLI trigger only; never automatic and never accepted from a
+mesh/channel message. See docs/adaptive/FIRMWARE-UPDATE.md.
+
+- `get update` — version, OTA slots, config state
+- `set update.url <manifest-url>`
+- `set update.pubkey <64-hex Ed25519 public key>`
+- `update check` — fetch + verify signed manifest, report availability
+- `update apply` / `update apply force` — download, hash-verify, write
+  inactive slot, reboot
+- `update rollback` — reboot into the previous slot
+- `get advert.interval` / `set advert.interval <0|5-240>` — opt-in
+  zero-hop advert heartbeat in minutes (0 = off, default)

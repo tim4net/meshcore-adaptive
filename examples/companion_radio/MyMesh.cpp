@@ -1,8 +1,12 @@
 #include "MyMesh.h"
 
 #include <Arduino.h> // needed for PlatformIO
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
 #include <WiFi.h>
+#endif
+#if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE)
+#include <helpers/esp32/FirmwareUpdater.h>
+#include <helpers/FirmwareUpdateLogic.h>
 #endif
 #include <Mesh.h>
 
@@ -2357,6 +2361,73 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
+  if (strcmp(command, "get advert.interval") == 0) {
+    sprintf(reply, "> advert.interval %d mins (0=off, zero-hop)",
+            (int)_prefs.advert_interval_mins);
+    return true;
+  }
+  if (memcmp(command, "set advert.interval ", 20) == 0) {
+    int v = atoi(&command[20]);
+    if (v != 0 && (v < 5 || v > 240)) {
+      strcpy(reply, "Error: advert.interval must be 0 or 5-240");
+    } else {
+      _prefs.advert_interval_mins = (uint16_t)v;
+      _next_advert_ms = 0;
+      savePrefs();
+      sprintf(reply, "> advert.interval %d mins", v);
+    }
+    return true;
+  }
+
+#if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE)
+  // Signed firmware update over WiFi. Explicit CLI trigger only: never
+  // timer-driven, never accepted from a mesh/channel message (any channel
+  // key holder must not be able to push firmware to crew nodes).
+  if (memcmp(command, "set update.url ", 15) == 0) {
+    StrHelper::strncpy(_prefs.update_url, &command[15], sizeof(_prefs.update_url));
+    savePrefs();
+    sprintf(reply, "> update.url is now %s", _prefs.update_url);
+    return true;
+  }
+  if (memcmp(command, "set update.pubkey ", 18) == 0) {
+    const char* v = &command[18];
+    if (!fwupdate::isHexStr(v, 64)) {
+      strcpy(reply, "Error: update.pubkey must be 64 hex chars");
+    } else {
+      StrHelper::strncpy(_prefs.update_pubkey_hex, v, sizeof(_prefs.update_pubkey_hex));
+      savePrefs();
+      strcpy(reply, "> update.pubkey updated");
+    }
+    return true;
+  }
+  if (strcmp(command, "get update") == 0 || strcmp(command, "update check") == 0 ||
+      strcmp(command, "update apply") == 0 || strcmp(command, "update apply force") == 0 ||
+      strcmp(command, "update rollback") == 0) {
+    fwupdate_esp32::Config cfg;
+    cfg.manifest_url = _prefs.update_url;
+    cfg.pubkey_hex = _prefs.update_pubkey_hex;
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
+    cfg.wifi_ssid = _prefs.getWifiSSID();
+    cfg.wifi_pwd = _prefs.wifi_pwd;
+#else
+    cfg.wifi_ssid = "";
+    cfg.wifi_pwd = "";
+#endif
+    cfg.current_version = FIRMWARE_VERSION;
+    // reply buffer is 160 bytes in the CLI path; updater writes bounded.
+    if (strcmp(command, "get update") == 0) {
+      fwupdate_esp32::status(cfg, reply, 160);
+    } else if (strcmp(command, "update check") == 0) {
+      fwupdate_esp32::check(cfg, reply, 160);
+    } else if (strcmp(command, "update rollback") == 0) {
+      fwupdate_esp32::rollback(reply, 160);
+    } else {
+      fwupdate_esp32::apply(cfg, strcmp(command, "update apply force") == 0, reply, 160);
+    }
+    return true;
+  }
+#endif
+
   // SOS beacon: config persists, armed state never does. Replies carry
   // channel index only, never the channel name.
   if (strcmp(command, "get sos") == 0) {
@@ -2492,7 +2563,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
   if (memcmp(command, "set wifi.ssid ", 14) == 0) {
     StrHelper::strncpy(_prefs.wifi_ssid, &command[14], sizeof(_prefs.wifi_ssid));
     savePrefs();
@@ -2948,6 +3019,23 @@ void MyMesh::loop() {
 
   if (_sos.due(_ms->getMillis())) {
     sendSosBeacon();
+  }
+
+  // Opt-in advert heartbeat: zero-hop only (never flood), so a docked or
+  // carried node is discoverable nearby without spamming repeaters.
+  if (_prefs.advert_interval_mins > 0) {
+    unsigned long now = _ms->getMillis();
+    if (_next_advert_ms == 0) {
+      _next_advert_ms = now + (unsigned long)_prefs.advert_interval_mins * 60000UL;
+    } else if (millisHasNowPassed(_next_advert_ms)) {
+      _next_advert_ms = now + (unsigned long)_prefs.advert_interval_mins * 60000UL;
+      mesh::Packet* pkt = (_prefs.advert_loc_policy == ADVERT_LOC_NONE)
+          ? createSelfAdvert(_prefs.node_name)
+          : createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+      if (pkt) sendZeroHop(pkt);
+    }
+  } else {
+    _next_advert_ms = 0;
   }
 
   if (_cli_rescue) {
