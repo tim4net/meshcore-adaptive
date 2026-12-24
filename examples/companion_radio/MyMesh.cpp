@@ -3,6 +3,9 @@
 #include <Arduino.h> // needed for PlatformIO
 #if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
 #include <WiFi.h>
+#if defined(ESP_PLATFORM)
+#include <esp_random.h>  // hardware RNG for wifi clone export salt
+#endif
 #endif
 #if defined(ESP_PLATFORM) && defined(ENABLE_FIRMWARE_UPDATE)
 #include <helpers/esp32/FirmwareUpdater.h>
@@ -2723,6 +2726,194 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     } else {
       strcpy(reply, "> (not connected)");
     }
+    return true;
+  }
+  // Sealed wifi clone provisioning (see helpers/WifiCloneSeal.h). Export
+  // seals all saved networks to the target identity pubkey; the host only
+  // relays opaque base64 parts. Import opens on-device and applies slots
+  // as-is, leaving unlisted target slots untouched. Local CLI only:
+  // mesh-remote CLI (sender_timestamp != 0) is refused. The companion
+  // frame route (USB/BLE/TCP) and serial rescue pass timestamp 0, the
+  // same trust level as set wifi.pwd today.
+  if (strcmp(command, "get wifi.clone_pubkey") == 0) {
+    strcpy(reply, "> ");
+    mesh::Utils::toHex(reply + 2, self_id.pub_key, PUB_KEY_SIZE);
+    return true;
+  }
+  if (memcmp(command, "get wifi.export ", 16) == 0) {
+    if (sender_timestamp != 0) {
+      strcpy(reply, "Error: wifi clone is local CLI only");
+      return true;
+    }
+    const char* hex = command + 16;
+    uint8_t target_pub[PUB_KEY_SIZE];
+    if (strlen(hex) != PUB_KEY_SIZE * 2 ||
+        !mesh::Utils::fromHex(target_pub, PUB_KEY_SIZE, hex) ||
+        memcmp(target_pub, self_id.pub_key, PUB_KEY_SIZE) == 0) {
+      strcpy(reply, "Error: expected target clone_pubkey (64 hex, not own)");
+      return true;
+    }
+    // Static, not stack: payload+blob are ~900 bytes together and the CLI
+    // runs on a bounded task stack. Wiped after use (holds passwords).
+    static wifi_clone::Payload payload;
+    static uint8_t blob[wifi_clone::kMaxBlob];
+    payload = wifi_clone::Payload();
+    payload.wifi_enabled = _prefs.wifi_enabled;
+    for (int i = 0; i < NodePrefs::kWifiSlots; i++) {
+      const char* ssid = i == 0 ? _prefs.getWifiSSID() : _prefs.wifiSlotSsid(i);
+      if (!ssid[0]) continue;
+      wifi_clone::Network& net = payload.nets[payload.count++];
+      net.slot = i;
+      StrHelper::strncpy(net.ssid, ssid, sizeof(net.ssid));
+      StrHelper::strncpy(net.pwd, _prefs.wifiSlotPwd(i), sizeof(net.pwd));
+    }
+    if (payload.count == 0) {
+      wifi_clone::wipe(&payload, sizeof(payload));
+      strcpy(reply, "Error: no saved wifi networks to export");
+      return true;
+    }
+    uint8_t shared[PUB_KEY_SIZE];
+    self_id.calcSharedSecret(shared, target_pub);
+    uint8_t salt[wifi_clone::kSaltLen];
+#if defined(ESP_PLATFORM)
+    esp_fill_random(salt, sizeof(salt));
+#else
+    getRNG()->random(salt, sizeof(salt));
+#endif
+    int networks = payload.count;
+    int blob_len = wifi_clone::seal(shared, self_id.pub_key, target_pub, salt,
+                                    payload, blob, sizeof(blob));
+    wifi_clone::wipe(shared, sizeof(shared));
+    wifi_clone::wipe(&payload, sizeof(payload));
+    if (blob_len <= 0) {
+      wifi_clone::wipe(blob, sizeof(blob));
+      strcpy(reply, "Error: wifi export seal failed");
+      return true;
+    }
+    _wifi_clone_b64_len = wifi_clone::b64Encode(
+        blob, blob_len, _wifi_clone_b64, sizeof(_wifi_clone_b64));
+    wifi_clone::wipe(blob, sizeof(blob));
+    _wifi_clone_import_parts = 0;  // export supersedes any partial import
+    _wifi_clone_import_len = 0;
+    int parts = (_wifi_clone_b64_len + wifi_clone::kChunkB64 - 1) /
+                wifi_clone::kChunkB64;
+    sprintf(reply, "> wifi.export parts=%d bytes=%d networks=%d enabled=%d",
+            parts, blob_len, networks, _prefs.wifi_enabled);
+    return true;
+  }
+  if (memcmp(command, "get wifi.export.part ", 21) == 0) {
+    if (sender_timestamp != 0) {
+      strcpy(reply, "Error: wifi clone is local CLI only");
+      return true;
+    }
+    int part = atoi(command + 21);
+    int parts = (_wifi_clone_b64_len + wifi_clone::kChunkB64 - 1) /
+                wifi_clone::kChunkB64;
+    if (_wifi_clone_b64_len == 0 || part < 1 || part > parts) {
+      strcpy(reply, "Error: no wifi export cached (run get wifi.export first)");
+      return true;
+    }
+    int off = (part - 1) * wifi_clone::kChunkB64;
+    int chunk = _wifi_clone_b64_len - off;
+    if (chunk > wifi_clone::kChunkB64) chunk = wifi_clone::kChunkB64;
+    int pos = sprintf(reply, "> %d/%d ", part, parts);
+    memcpy(reply + pos, _wifi_clone_b64 + off, chunk);
+    reply[pos + chunk] = 0;
+    return true;
+  }
+  if (strcmp(command, "set wifi.import.reset") == 0) {
+    _wifi_clone_import_parts = 0;
+    _wifi_clone_import_len = 0;
+    _wifi_clone_import_next = 0;
+    strcpy(reply, "> wifi.import reset");
+    return true;
+  }
+  if (memcmp(command, "set wifi.import ", 16) == 0) {
+    if (sender_timestamp != 0) {
+      strcpy(reply, "Error: wifi clone is local CLI only");
+      return true;
+    }
+    // "set wifi.import <part>/<parts> <base64 chunk>", parts in order.
+    const char* arg = command + 16;
+    char* slash = nullptr;
+    long part = strtol(arg, &slash, 10);
+    char* space = nullptr;
+    long parts = (slash && *slash == '/') ? strtol(slash + 1, &space, 10) : 0;
+    if (!space || *space != ' ' || part < 1 || parts < 1 ||
+        parts > wifi_clone::kMaxParts || part > parts) {
+      strcpy(reply, "Error: expected set wifi.import <part>/<parts> <chunk>");
+      return true;
+    }
+    const char* chunk = space + 1;
+    int chunk_len = strlen(chunk);
+    if (part == 1) {  // (re)start accumulation
+      _wifi_clone_import_parts = parts;
+      _wifi_clone_import_len = 0;
+      _wifi_clone_import_next = 1;
+    }
+    if (parts != _wifi_clone_import_parts || part != _wifi_clone_import_next ||
+        chunk_len < 1 || chunk_len > wifi_clone::kChunkB64 ||
+        _wifi_clone_import_len + chunk_len > wifi_clone::kMaxB64) {
+      _wifi_clone_import_parts = 0;
+      _wifi_clone_import_len = 0;
+      strcpy(reply, "Error: wifi.import part out of order (restart at 1)");
+      return true;
+    }
+    memcpy(_wifi_clone_b64 + _wifi_clone_import_len, chunk, chunk_len);
+    _wifi_clone_import_len += chunk_len;
+    _wifi_clone_b64[_wifi_clone_import_len] = 0;
+    _wifi_clone_b64_len = 0;  // import buffer reuse kills export cache
+    _wifi_clone_import_next++;
+    if (part < parts) {
+      sprintf(reply, "> wifi.import part %ld/%ld ok", part, parts);
+      return true;
+    }
+    _wifi_clone_import_parts = 0;
+    static uint8_t blob[wifi_clone::kMaxBlob];
+    static wifi_clone::Payload payload;
+    int blob_len = wifi_clone::b64Decode(_wifi_clone_b64, _wifi_clone_import_len,
+                                         blob, sizeof(blob));
+    _wifi_clone_import_len = 0;
+    if (blob_len < wifi_clone::kHeaderLen + wifi_clone::kTagLen + 3) {
+      wifi_clone::wipe(blob, sizeof(blob));
+      strcpy(reply, "Error: wifi.import bad base64");
+      return true;
+    }
+    char hash_hex[33];
+    wifi_clone::blobHashHex(blob, blob_len, hash_hex);
+    if (strcmp(hash_hex, _prefs.wifi_clone_last) == 0) {
+      wifi_clone::wipe(blob, sizeof(blob));
+      strcpy(reply, "Error: wifi.import replay of last blob (re-export for a fresh one)");
+      return true;
+    }
+    // Source pubkey rides in the blob header (bytes 4..35); ECDH against it
+    // both derives the key and authenticates the source identity.
+    uint8_t shared[PUB_KEY_SIZE];
+    self_id.calcSharedSecret(shared, blob + 4);
+    bool ok = wifi_clone::open(shared, self_id.pub_key, blob, blob_len,
+                               payload, nullptr);
+    wifi_clone::wipe(shared, sizeof(shared));
+    wifi_clone::wipe(blob, sizeof(blob));
+    if (!ok) {
+      wifi_clone::wipe(&payload, sizeof(payload));
+      strcpy(reply, "Error: wifi.import open failed (wrong target or tampered)");
+      return true;
+    }
+    char slots[16] = {0};
+    int spos = 0;
+    for (int i = 0; i < payload.count; i++) {
+      const wifi_clone::Network& net = payload.nets[i];
+      StrHelper::strncpy(_prefs.wifiSlotSsidBuf(net.slot), net.ssid, 33);
+      StrHelper::strncpy(_prefs.wifiSlotPwdBuf(net.slot), net.pwd, 64);
+      spos += sprintf(slots + spos, "%s%d", i ? "," : "", net.slot + 1);
+    }
+    _prefs.wifi_enabled = payload.wifi_enabled;
+    StrHelper::strncpy(_prefs.wifi_clone_last, hash_hex,
+                       sizeof(_prefs.wifi_clone_last));
+    savePrefs();
+    sprintf(reply, "> wifi.import ok networks=%d slots=%s enabled=%d",
+            payload.count, slots, _prefs.wifi_enabled);
+    wifi_clone::wipe(&payload, sizeof(payload));
     return true;
   }
 #endif

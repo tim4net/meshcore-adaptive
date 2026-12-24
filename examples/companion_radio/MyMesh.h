@@ -11,7 +11,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "v1.19.0-adaptive.18"
+#define FIRMWARE_VERSION "v1.19.0-adaptive.19"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
@@ -24,6 +24,9 @@
 
 #include "DataStore.h"
 #include <helpers/CompanionNodePrefs.h>
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
+#include <helpers/WifiCloneSeal.h>
+#endif
 
 #include <RTClib.h>
 #include <helpers/ArduinoHelpers.h>
@@ -244,8 +247,21 @@ private:
   bool _iter_started;
   bool _cli_rescue;
   bool send_unscoped;   // force un-scoped flood (instead of using send_scope)
-  char cli_command[80];
+  // 200 (was 80) so the serial rescue console can carry wifi clone
+  // commands: a 64-hex pubkey export line and 120-char base64 import
+  // chunks both overflowed 80.
+  char cli_command[200];
   char reply_buf[166];
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
+  // Sealed wifi clone transfer state (volatile; see WifiCloneSeal.h).
+  // Export caches the sealed blob (base64) for part-wise readout; import
+  // accumulates base64 parts until complete, then opens and applies.
+  char _wifi_clone_b64[wifi_clone::kMaxB64 + 1];
+  int _wifi_clone_b64_len = 0;   // export cache length, 0 = none
+  int _wifi_clone_import_len = 0;  // accumulated import chars
+  int _wifi_clone_import_parts = 0;  // expected part count, 0 = idle
+  int _wifi_clone_import_next = 0;   // next expected part index (1-based)
+#endif
   uint8_t app_target_ver;
   uint8_t *sign_data;
   uint32_t sign_data_len;

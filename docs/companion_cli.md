@@ -500,6 +500,47 @@ if old firmware re-saves prefs).
 
 ---
 
+#### Sealed clone provisioning (since adaptive.19)
+
+Copy saved networks from one device to another without the password ever
+appearing in plaintext off-device. The source seals all saved networks
+(slots preserved, plus `wifi.enabled`) to the target's MeshCore identity
+public key (X25519 ECDH via the existing identity keys, ChaCha20 +
+HMAC-SHA-256 encrypt-then-MAC; see `src/helpers/WifiCloneSeal.h`). The
+host only relays opaque base64 parts between the two USB/BLE/TCP CLI
+sessions. Import writes the carried slots and leaves the target's other
+slots untouched; clearing a slot on the source does not propagate.
+
+**Flow** (source = device that has the networks, target = new device):
+
+1. Target: `get wifi.clone_pubkey` → `> <64 hex>`
+2. Source: `get wifi.export <target hex>` →
+   `> wifi.export parts=<n> bytes=<b> networks=<c> enabled=<e>`
+3. Source: `get wifi.export.part <i>` for `i` = 1..n → `> <i>/<n> <chunk>`
+4. Target: `set wifi.import <i>/<n> <chunk>` for each part, in order →
+   `> wifi.import part <i>/<n> ok`, finally
+   `> wifi.import ok networks=<c> slots=<list> enabled=<e>`
+   (`set wifi.import.reset` abandons a partial import; starting again at
+   part 1 also restarts.)
+5. Verify on target: `get wifi.networks`, then `get wifi.status`.
+
+A typical single network is 2 parts; the worst case (4 full slots) is 6.
+Parts are 120 base64 chars so each line fits the companion frame and the
+serial rescue console.
+
+**Security notes:** export/import are local CLI only — mesh-remote CLI is
+refused; the companion frame route (USB/BLE/TCP) has the same trust level
+as `set wifi.pwd`. Anyone who can run local CLI on the source can export
+to a device they control, so treat physical/USB access as provisioning
+authority. Blobs are authenticated (only the named source identity could
+have sealed one for this target) but have no forward secrecy: later
+compromise of either identity private key opens captured blobs, so do not
+archive them. Exact replay of the last imported blob is rejected
+(re-export mints a fresh blob); replaying an older blob after a newer
+import is not detected — another reason not to keep blobs around.
+
+---
+
 ### UI
 
 #### Show clock

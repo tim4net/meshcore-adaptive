@@ -90,6 +90,10 @@ public:
   char wifi_pwd3[64] = {0};
   char wifi_ssid4[33] = {0};
   char wifi_pwd4[64] = {0};
+  // Replay guard for sealed wifi clone import: hex fingerprint of the last
+  // imported blob (empty = none). Re-exporting mints a fresh blob, so this
+  // only blocks re-applying the exact same captured blob.
+  char wifi_clone_last[33] = {0};
 #if defined(BLE_PIN_CODE)
   // BLE companion builds default WiFi off for battery: WiFi/mDNS must be
   // explicitly enabled (set wifi.enabled 1) instead of starting by default.
@@ -363,6 +367,7 @@ private:
       def("ssid4", _parent->wifi_ssid4, sizeof(_parent->wifi_ssid4));
       def("pwd4", _parent->wifi_pwd4, sizeof(_parent->wifi_pwd4));
       def("enabled", _parent->wifi_enabled);
+      def("clone_last", _parent->wifi_clone_last, sizeof(_parent->wifi_clone_last));
     }
   public:
     WiFiPrefs(NodePrefs* parent) : _parent(parent) { }
