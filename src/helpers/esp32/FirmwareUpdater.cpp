@@ -9,6 +9,8 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/platform.h>
+#include <esp_heap_caps.h>
 #include <ed_25519.h>
 #include <cstring>
 #include <cstdio>
@@ -41,6 +43,22 @@ static void recordCheck(bool available, const char* version, const char* error) 
 // (setInsecure): authenticity/integrity come from the Ed25519 manifest
 // signature + signed SHA-256, not from the transport or the host, so a
 // compromised mirror/CDN still cannot install unsigned firmware.
+// BLE+WiFi builds do not have enough contiguous internal heap for
+// mbedTLS buffers (SSL alloc fails, http -1). Route mbedTLS
+// allocations to PSRAM first, internal heap as fallback.
+static void* tlsCalloc(size_t n, size_t size) {
+  void* p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) p = heap_caps_calloc(n, size, MALLOC_CAP_8BIT);
+  return p;
+}
+static void tlsAllocInit() {
+  static bool done = false;
+  if (!done) {
+    mbedtls_platform_set_calloc_free(tlsCalloc, free);
+    done = true;
+  }
+}
+
 struct HttpGet {
   WiFiClientSecure secure;
   HTTPClient http;
@@ -50,6 +68,7 @@ struct HttpGet {
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent("meshcore-adaptive-updater");
     if (strncmp(url, "https://", 8) == 0) {
+      tlsAllocInit();
       secure.setInsecure();
       secure.setTimeout(timeout_ms / 1000);
       return http.begin(secure, url);
@@ -128,22 +147,22 @@ static bool fetchManifest(const Config& cfg, fwupdate::Manifest& m,
 
 void status(const Config& cfg, char* reply, int reply_size) {
   const esp_partition_t* running = esp_ota_get_running_partition();
-  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
   char avail[48];
   if (!s_last_done) snprintf(avail, sizeof(avail), "unknown");
   else if (s_last_error[0]) snprintf(avail, sizeof(avail), "error:%s", s_last_error);
   else snprintf(avail, sizeof(avail), "%s:%s", s_last_available ? "yes" : "no",
                 s_last_version);
   snprintf(reply, reply_size,
-           "> update version=%s slot=%s next=%s pubkey=%s wifi=%s "
-           "auto_check=%d auto_apply=%d available=%s source=%s",
+           "> update version=%s slot=%s pubkey=%s wifi=%s "
+           "auto_check=%d auto_apply=%d available=%s src=%s heap=%lu psram=%lu",
            cfg.current_version,
            running ? running->label : "?",
-           next ? next->label : "none",
            (cfg.pubkey_hex && cfg.pubkey_hex[0]) ? "(set)" : "(unset)",
            WiFi.status() == WL_CONNECTED ? "connected" : "down",
            cfg.auto_check ? 1 : 0, cfg.auto_apply ? 1 : 0, avail,
-           cfg.url_is_default ? "github-latest" : "custom");
+           cfg.url_is_default ? "github" : "custom",
+           (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+           (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
 static bool checkLocked(const Config& cfg, char* reply, int reply_size,
