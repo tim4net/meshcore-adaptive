@@ -71,7 +71,7 @@ public:
   char update_url[129] = {0};          // signed manifest URL override; empty = GitHub latest for this variant
   char update_pubkey_hex[65] = {0};    // Ed25519 update signing public key
   uint8_t update_auto_check = 1;       // docked (WiFi up) manifest check, flag availability
-  uint8_t update_auto_apply = 0;       // auto-apply a verified newer release when docked
+  uint8_t update_auto_apply = 1;       // auto-apply a verified newer release when docked
   float adc_multiplier = 0;   // battery ADC multiplier, 0 = board default
 #if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_FIRMWARE_UPDATE)
   #ifndef WIFI_SSID

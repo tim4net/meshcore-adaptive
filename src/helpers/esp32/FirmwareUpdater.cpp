@@ -328,6 +328,7 @@ void spawnAutoCheck(const Config& cfg) {
     c.auto_check = true;
     c.auto_apply = a->auto_apply;
     char reply[192];
+    {
     BusyGuard guard;
     if (guard.held) {
       bool available = false;
@@ -345,6 +346,7 @@ void spawnAutoCheck(const Config& cfg) {
         Serial.printf("update auto-check failed: %s\n", reply);
       }
     }
+    }  // guard released before vTaskDelete (destructors do not run)
     delete a;
     vTaskDelete(nullptr);
   }, "fwupd_auto", 16384, args, 1, nullptr);
